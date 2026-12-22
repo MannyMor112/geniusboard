@@ -50,21 +50,23 @@ public final class GeniusBoardHook {
         Log.i(TAG, "GeniusBoard hook initialized on " + service.getPackageName());
     }
 
-    public static View wrapInputView(InputMethodService service, View originalView) {
+    public static View wrapInputView(View originalView) {
         if (originalView == null) return null;
-        serviceRef = new WeakReference<>(service);
+        InputMethodService service = serviceRef.get();
+        Context ctx = (service != null) ? service : originalView.getContext();
+        if (ctx == null) return originalView;
 
         try {
             if (originalView.getParent() instanceof ViewGroup) {
                 ((ViewGroup) originalView.getParent()).removeView(originalView);
             }
 
-            LinearLayout container = new LinearLayout(service);
+            LinearLayout container = new LinearLayout(ctx);
             container.setOrientation(LinearLayout.VERTICAL);
             container.setLayoutParams(new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            GeniusBoardStripView strip = new GeniusBoardStripView(service, new GeniusBoardStripView.Listener() {
+            GeniusBoardStripView strip = new GeniusBoardStripView(ctx, new GeniusBoardStripView.Listener() {
                 @Override
                 public void onCompletionClicked(String completion) {
                     applyCompletion(completion);
@@ -86,7 +88,7 @@ public final class GeniusBoardHook {
                 }
             });
             stripRef = new WeakReference<>(strip);
-            strip.setVisibility(GeniusBoardConfig.isEnabled(service) ? View.VISIBLE : View.GONE);
+            strip.setVisibility(GeniusBoardConfig.isEnabled(ctx) ? View.VISIBLE : View.GONE);
 
             container.addView(strip);
             container.addView(originalView, new LinearLayout.LayoutParams(

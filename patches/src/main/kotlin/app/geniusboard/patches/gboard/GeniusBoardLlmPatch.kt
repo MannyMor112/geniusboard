@@ -35,7 +35,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 2. onCreateInputView(): wrap every return-object with GeniusBoardHook.wrapInputView(this, view)
+        // 2. onCreateInputView(): wrap every return-object with GeniusBoardHook.wrapInputView(view)
         InputMethodServiceOnCreateInputViewFingerprint.method.apply {
             val returnIndices = implementation!!.instructions
                 .withIndex()
@@ -48,7 +48,7 @@ val geniusBoardLlmPatch = patch(
                 addInstructions(
                     idx,
                     """
-                        invoke-static { p0, v$reg }, $HOOK_CLASS->wrapInputView(Landroid/inputmethodservice/InputMethodService;Landroid/view/View;)Landroid/view/View;
+                        invoke-static { v$reg }, $HOOK_CLASS->wrapInputView(Landroid/view/View;)Landroid/view/View;
                         move-result-object v$reg
                     """
                 )
