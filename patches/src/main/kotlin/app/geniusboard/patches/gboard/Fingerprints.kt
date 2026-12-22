@@ -1,6 +1,7 @@
 package app.geniusboard.patches.gboard
 
 import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.opcode
 import app.morphe.patcher.string
@@ -108,5 +109,47 @@ object CandidateSelectFingerprint : Fingerprint(
     custom = { _, classDef -> classDef.superclass == IMS_SUPERCLASS },
     filters = listOf(
         string("CANDIDATE_SELECT: expected text candidate")
+    )
+)
+
+object PreferenceHeaderInitFingerprint : Fingerprint(
+    definingClass = "Lcom/google/android/libraries/inputmethod/preferencewidgets/PreferenceHeaderFragment;",
+    returnType = "V",
+    parameters = emptyList(),
+    filters = listOf(
+        methodCall(
+            returnType = "Landroidx/preference/PreferenceScreen;"
+        ),
+        fieldAccess(
+            opcode = Opcode.IPUT_OBJECT,
+            definingClass = "Landroidx/preference/Preference;"
+        )
+    )
+)
+
+object PreferenceSetSummaryFingerprint : Fingerprint(
+    definingClass = "Landroidx/preference/Preference;",
+    returnType = "V",
+    parameters = listOf("Ljava/lang/CharSequence;"),
+    filters = listOf(
+        string("Preference already has a SummaryProvider set.")
+    )
+)
+
+object PreferenceGroupAddFingerprint : Fingerprint(
+    definingClass = "Landroidx/preference/PreferenceGroup;",
+    returnType = "V",
+    parameters = listOf("Landroidx/preference/Preference;"),
+    filters = listOf(
+        string("Found duplicated key: \"")
+    )
+)
+
+object PreferenceSetKeyFingerprint : Fingerprint(
+    definingClass = "Landroidx/preference/Preference;",
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;"),
+    filters = listOf(
+        string("Preference does not have a key assigned.")
     )
 )

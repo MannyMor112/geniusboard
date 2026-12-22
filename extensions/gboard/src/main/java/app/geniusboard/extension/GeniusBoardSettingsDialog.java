@@ -1,41 +1,43 @@
 package app.geniusboard.extension;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 
-import java.util.Arrays;
-import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class GeniusBoardSettingsDialog {
-    private static final List<String> PROVIDERS = Arrays.asList("openai", "gemini", "claude");
-    private static final List<String> CONNECTION_MODE_VALUES = Arrays.asList("direct", "local");
-    private static final List<String> CONNECTION_MODE_LABELS = Arrays.asList(
-            "direct (Built-in — no Termux needed)",
-            "local (Termux 127.0.0.1:8765)"
-    );
-    private static final List<String> AUTOCORRECT_MODES = Arrays.asList("auto", "suggest", "off");
+    private static final String[] PROVIDERS = {"openai", "gemini", "claude"};
+    private static final String[] PROVIDER_LABELS = {"OpenAI", "Gemini", "Claude"};
+    private static final String[] AC_MODES = {"auto", "suggest", "off"};
+    private static final String[] AC_LABELS = {"Auto", "Suggest", "Off"};
+    private static final String[] CONN_MODES = {"direct", "local"};
+    private static final String[] CONN_LABELS = {"Direct (Built-in)", "Local Termux"};
+
     private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
@@ -43,271 +45,412 @@ public final class GeniusBoardSettingsDialog {
 
     public static void show(Context context, IBinder windowToken, Runnable onSaved) {
         final Context appCtx = context.getApplicationContext();
+        final boolean isDark = (context.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
 
+        final int bgSheet = isDark ? Color.parseColor("#181A1F") : Color.parseColor("#F5F7FB");
+        final int bgCard = isDark ? Color.parseColor("#23262E") : Color.parseColor("#FFFFFF");
+        final int bgPillOff = isDark ? Color.parseColor("#2E323C") : Color.parseColor("#E6EAF2");
+        final int bgInput = isDark ? Color.parseColor("#16181D") : Color.parseColor("#F1F4F9");
+        final int strokeColor = isDark ? Color.parseColor("#353945") : Color.parseColor("#D5DCE8");
+        final int textPrimary = isDark ? Color.parseColor("#F1F3F4") : Color.parseColor("#1A1C1E");
+        final int textSecondary = isDark ? Color.parseColor("#A4ABB6") : Color.parseColor("#5C6370");
+        final int accent = Color.parseColor("#3B82F6");
+        final int accentText = Color.WHITE;
+        final int okColor = isDark ? Color.parseColor("#4ADE80") : Color.parseColor("#15803D");
+        final int warnColor = isDark ? Color.parseColor("#FBBF24") : Color.parseColor("#B45309");
+        final int errColor = isDark ? Color.parseColor("#F87171") : Color.parseColor("#B91C1C");
+
+        final Dialog dialog = new Dialog(context);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout shell = new LinearLayout(context);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackground(roundRect(bgSheet, dp(context, 22), strokeColor, dp(context, 1)));
+
+        // --- Pinned Header ---
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(context, 20), dp(context, 18), dp(context, 20), dp(context, 12));
+
+        LinearLayout titleRow = new LinearLayout(context);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView titleView = makeText(context, "✦ GeniusBoard LLM", 19f, textPrimary, true);
+        titleRow.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView statusBadge = makeText(context, "", 11.5f, okColor, true);
+        statusBadge.setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4));
+        titleRow.addView(statusBadge);
+        header.addView(titleRow);
+
+        TextView telemetryView = makeText(context, GeniusBoardHook.getLastStatusSummary(appCtx), 12f, textSecondary, false);
+        telemetryView.setPadding(0, dp(context, 4), 0, 0);
+        header.addView(telemetryView);
+        shell.addView(header);
+
+        // --- Scrollable Body ---
         ScrollView scrollView = new ScrollView(context);
-        LinearLayout root = new LinearLayout(context);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(context, 18);
-        root.setPadding(pad, pad, pad, pad);
-        scrollView.addView(root);
+        scrollView.setVerticalScrollBarEnabled(true);
+        LinearLayout body = new LinearLayout(context);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(context, 16), dp(context, 2), dp(context, 16), dp(context, 12));
+        scrollView.addView(body);
+        shell.addView(scrollView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        CheckBox enabledCheck = new CheckBox(context);
-        enabledCheck.setText("Enable GeniusBoard LLM");
-        enabledCheck.setChecked(GeniusBoardConfig.isEnabled(appCtx));
-        root.addView(enabledCheck);
+        // State holders
+        final String[] selectedProvider = {GeniusBoardConfig.getProvider(appCtx)};
+        final String[] selectedAcMode = {GeniusBoardConfig.getAutocorrectMode(appCtx)};
+        final String[] selectedConnMode = {GeniusBoardConfig.getConnectionMode(appCtx)};
+        final boolean[] advancedOpen = {false};
+        final String[] pendingDeviceCode = {""};
 
-        // Connection Mode
-        root.addView(makeLabel(context, "Connection Mode"));
-        Spinner modeSpinner = new Spinner(context);
-        modeSpinner.setAdapter(new ArrayAdapter<>(
-                context, android.R.layout.simple_spinner_dropdown_item, CONNECTION_MODE_LABELS));
-        int mIdx = CONNECTION_MODE_VALUES.indexOf(GeniusBoardConfig.getConnectionMode(appCtx));
-        modeSpinner.setSelection(Math.max(0, mIdx));
-        root.addView(modeSpinner);
+        // --- Card 1: Toggles ---
+        LinearLayout togglesCard = makeCard(context, bgCard, strokeColor);
+        Switch enabledSwitch = makeSwitch(context, "Enable AI autocomplete & autocorrect",
+                GeniusBoardConfig.isEnabled(appCtx), textPrimary, accent, bgPillOff);
+        togglesCard.addView(enabledSwitch);
 
-        // Provider
-        root.addView(makeLabel(context, "LLM Provider"));
-        Spinner providerSpinner = new Spinner(context);
-        providerSpinner.setAdapter(new ArrayAdapter<>(
-                context, android.R.layout.simple_spinner_dropdown_item, PROVIDERS));
-        final String[] activeProvider = {GeniusBoardConfig.getProvider(appCtx)};
-        int pIdx = PROVIDERS.indexOf(activeProvider[0]);
-        providerSpinner.setSelection(Math.max(0, pIdx));
-        root.addView(providerSpinner);
+        View div1 = makeDivider(context, strokeColor);
+        togglesCard.addView(div1);
 
-        // Account / Sign-In Card
-        LinearLayout authCard = new LinearLayout(context);
-        authCard.setOrientation(LinearLayout.VERTICAL);
-        int cardPad = dp(context, 12);
-        authCard.setPadding(cardPad, cardPad, cardPad, cardPad);
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(Color.parseColor("#141A73E8"));
-        cardBg.setStroke(dp(context, 1), Color.parseColor("#441A73E8"));
-        cardBg.setCornerRadius(dp(context, 10));
-        authCard.setBackground(cardBg);
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.topMargin = dp(context, 10);
-        cardLp.bottomMargin = dp(context, 6);
-        root.addView(authCard, cardLp);
+        Switch badgeSwitch = makeSwitch(context, "Show ✦ badge on AI suggestions",
+                GeniusBoardConfig.isShowAiBadge(appCtx), textPrimary, accent, bgPillOff);
+        togglesCard.addView(badgeSwitch);
+        body.addView(togglesCard, cardLp(context));
 
-        TextView authStatusText = new TextView(context);
-        authStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        authCard.addView(authStatusText);
+        // --- Card 2: Provider & Account ---
+        LinearLayout accountCard = makeCard(context, bgCard, strokeColor);
+        accountCard.addView(makeSectionTitle(context, "PROVIDER & ACCOUNT", textSecondary));
+
+        LinearLayout providerRow = new LinearLayout(context);
+        providerRow.setOrientation(LinearLayout.HORIZONTAL);
+        providerRow.setPadding(0, dp(context, 8), 0, dp(context, 10));
+        final TextView[] providerPills = new TextView[PROVIDERS.length];
+        for (int i = 0; i < PROVIDERS.length; i++) {
+            TextView pill = makePill(context, PROVIDER_LABELS[i], 13f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(context, 38), 1f);
+            if (i < PROVIDERS.length - 1) lp.rightMargin = dp(context, 8);
+            providerPills[i] = pill;
+            providerRow.addView(pill, lp);
+        }
+        accountCard.addView(providerRow);
+
+        TextView authLine = makeText(context, "", 13f, textSecondary, false);
+        authLine.setPadding(0, 0, 0, dp(context, 10));
+        accountCard.addView(authLine);
 
         LinearLayout authBtnRow = new LinearLayout(context);
         authBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        authBtnRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = dp(context, 8);
-        authCard.addView(authBtnRow, rowLp);
+        TextView signInPill = makePill(context, "Sign in with OpenAI", 13.5f);
+        signInPill.setBackground(roundRect(accent, dp(context, 12), 0, 0));
+        signInPill.setTextColor(accentText);
+        signInPill.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(0, dp(context, 42), 1f);
+        authBtnRow.addView(signInPill, siLp);
 
-        Button signInBtn = new Button(context);
-        LinearLayout.LayoutParams signInLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        authBtnRow.addView(signInBtn, signInLp);
+        TextView signOutPill = makePill(context, "Sign out", 13f);
+        signOutPill.setBackground(roundRect(bgPillOff, dp(context, 12), strokeColor, dp(context, 1)));
+        signOutPill.setTextColor(textPrimary);
+        LinearLayout.LayoutParams soLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 42));
+        soLp.leftMargin = dp(context, 8);
+        signOutPill.setPadding(dp(context, 14), 0, dp(context, 14), 0);
+        authBtnRow.addView(signOutPill, soLp);
+        accountCard.addView(authBtnRow);
 
-        Button signOutBtn = new Button(context);
-        signOutBtn.setText("Sign out");
-        authBtnRow.addView(signOutBtn);
+        // Device Code Box (hidden until OpenAI device auth starts)
+        LinearLayout deviceBox = new LinearLayout(context);
+        deviceBox.setOrientation(LinearLayout.VERTICAL);
+        deviceBox.setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12));
+        deviceBox.setBackground(roundRect(isDark ? Color.parseColor("#13233E") : Color.parseColor("#E8F0FE"),
+                dp(context, 12), accent, dp(context, 1)));
+        LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dbLp.topMargin = dp(context, 10);
+        deviceBox.setVisibility(View.GONE);
 
-        TextView apiKeyLabel = makeLabel(context, "API Key (per provider)");
-        authCard.addView(apiKeyLabel);
+        TextView deviceHint = makeText(context,
+                "Code copied! Paste it at auth.openai.com/codex/device (if prompted, enable device code login once in ChatGPT Security Settings).",
+                12f, textPrimary, false);
+        deviceHint.setGravity(Gravity.CENTER);
+        deviceBox.addView(deviceHint);
 
-        EditText apiKeyInput = new EditText(context);
-        apiKeyInput.setSingleLine(true);
-        apiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        apiKeyInput.setText(GeniusBoardConfig.getApiKey(appCtx, activeProvider[0]));
-        authCard.addView(apiKeyInput);
+        TextView deviceCodeView = makeText(context, "", 24f, isDark ? Color.parseColor("#93C5FD") : Color.parseColor("#1D4ED8"), true);
+        deviceCodeView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        deviceCodeView.setGravity(Gravity.CENTER);
+        deviceCodeView.setPadding(0, dp(context, 6), 0, dp(context, 8));
+        deviceBox.addView(deviceCodeView);
 
-        // Model Preset Picker + editable Model ID
-        root.addView(makeLabel(context, "Model Preset"));
-        Spinner modelPresetSpinner = new Spinner(context);
-        root.addView(modelPresetSpinner);
+        LinearLayout deviceBtnRow = new LinearLayout(context);
+        deviceBtnRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        root.addView(makeLabel(context, "Model ID (custom allowed)"));
-        EditText modelInput = new EditText(context);
-        modelInput.setText(GeniusBoardConfig.getModel(appCtx));
-        modelInput.setSingleLine(true);
-        root.addView(modelInput);
+        TextView copyOpenPill = makePill(context, "Copy & Open", 13f);
+        copyOpenPill.setBackground(roundRect(accent, dp(context, 10), 0, 0));
+        copyOpenPill.setTextColor(accentText);
+        LinearLayout.LayoutParams coLp = new LinearLayout.LayoutParams(0, dp(context, 38), 1f);
+        coLp.rightMargin = dp(context, 8);
+        deviceBtnRow.addView(copyOpenPill, coLp);
 
-        // Autocorrect & Debounce
-        root.addView(makeLabel(context, "Autocorrect Mode"));
-        Spinner acSpinner = new Spinner(context);
-        acSpinner.setAdapter(new ArrayAdapter<>(
-                context, android.R.layout.simple_spinner_dropdown_item, AUTOCORRECT_MODES));
-        int acIdx = AUTOCORRECT_MODES.indexOf(GeniusBoardConfig.getAutocorrectMode(appCtx));
-        acSpinner.setSelection(Math.max(0, acIdx));
-        root.addView(acSpinner);
+        TextView checkPollPill = makePill(context, "Check Status", 13f);
+        checkPollPill.setBackground(roundRect(bgPillOff, dp(context, 10), strokeColor, dp(context, 1)));
+        checkPollPill.setTextColor(textPrimary);
+        deviceBtnRow.addView(checkPollPill, new LinearLayout.LayoutParams(0, dp(context, 38), 1f));
 
-        root.addView(makeLabel(context, "Debounce (ms)"));
-        EditText debounceInput = new EditText(context);
+        deviceBox.addView(deviceBtnRow);
+        accountCard.addView(deviceBox, dbLp);
+
+        // API key input (shown directly for Gemini/Claude, moved/copied for OpenAI under Advanced or kept accessible)
+        LinearLayout keyWrap = new LinearLayout(context);
+        keyWrap.setOrientation(LinearLayout.VERTICAL);
+        keyWrap.setPadding(0, dp(context, 10), 0, 0);
+        TextView keyLabel = makeText(context, "API Key", 12f, textSecondary, false);
+        keyWrap.addView(keyLabel);
+        EditText apiKeyInput = makeInput(context, GeniusBoardConfig.getApiKey(appCtx, selectedProvider[0]),
+                "Paste API key", true, bgInput, strokeColor, textPrimary, textSecondary);
+        keyWrap.addView(apiKeyInput, inputLp(context));
+        accountCard.addView(keyWrap);
+        body.addView(accountCard, cardLp(context));
+
+        // --- Card 3: Model ---
+        LinearLayout modelCard = makeCard(context, bgCard, strokeColor);
+        modelCard.addView(makeSectionTitle(context, "MODEL", textSecondary));
+
+        HorizontalScrollView modelScroll = new HorizontalScrollView(context);
+        modelScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout modelRow = new LinearLayout(context);
+        modelRow.setOrientation(LinearLayout.HORIZONTAL);
+        modelRow.setPadding(0, dp(context, 8), 0, dp(context, 10));
+        modelScroll.addView(modelRow);
+        modelCard.addView(modelScroll);
+
+        modelCard.addView(makeText(context, "Custom Model ID", 12f, textSecondary, false));
+        EditText modelInput = makeInput(context, GeniusBoardConfig.getModel(appCtx),
+                "e.g. gpt-6-luna", false, bgInput, strokeColor, textPrimary, textSecondary);
+        modelCard.addView(modelInput, inputLp(context));
+        body.addView(modelCard, cardLp(context));
+
+        // --- Card 4: Autocorrect ---
+        LinearLayout acCard = makeCard(context, bgCard, strokeColor);
+        acCard.addView(makeSectionTitle(context, "AUTOCORRECT", textSecondary));
+
+        LinearLayout acRow = new LinearLayout(context);
+        acRow.setOrientation(LinearLayout.HORIZONTAL);
+        acRow.setPadding(0, dp(context, 8), 0, 0);
+        final TextView[] acPills = new TextView[AC_MODES.length];
+        for (int i = 0; i < AC_MODES.length; i++) {
+            TextView pill = makePill(context, AC_LABELS[i], 13f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(context, 38), 1f);
+            if (i < AC_MODES.length - 1) lp.rightMargin = dp(context, 8);
+            acPills[i] = pill;
+            acRow.addView(pill, lp);
+        }
+        acCard.addView(acRow);
+        body.addView(acCard, cardLp(context));
+
+        // --- Card 5: Live Test ---
+        LinearLayout testCard = makeCard(context, bgCard, strokeColor);
+        TextView testBtn = makePill(context, "Test Live Suggestions", 14f);
+        testBtn.setBackground(roundRect(accent, dp(context, 12), 0, 0));
+        testBtn.setTextColor(accentText);
+        testBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        testCard.addView(testBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 42)));
+
+        TextView testResult = makeText(context,
+                "Runs a real autocomplete query using your current settings.", 12.5f, textSecondary, false);
+        testResult.setPadding(dp(context, 4), dp(context, 10), dp(context, 4), 0);
+        testCard.addView(testResult);
+        body.addView(testCard, cardLp(context));
+
+        // --- Collapsible Card 6: Advanced Settings ---
+        LinearLayout advCard = makeCard(context, bgCard, strokeColor);
+        TextView advToggle = makeText(context, "Advanced Settings ▸", 13f, textSecondary, true);
+        advToggle.setPadding(0, dp(context, 2), 0, dp(context, 2));
+        advCard.addView(advToggle);
+
+        LinearLayout advBody = new LinearLayout(context);
+        advBody.setOrientation(LinearLayout.VERTICAL);
+        advBody.setVisibility(View.GONE);
+        advBody.setPadding(0, dp(context, 10), 0, 0);
+
+        advBody.addView(makeText(context, "Connection Mode", 12f, textSecondary, false));
+        LinearLayout connRow = new LinearLayout(context);
+        connRow.setOrientation(LinearLayout.HORIZONTAL);
+        connRow.setPadding(0, dp(context, 6), 0, dp(context, 10));
+        final TextView[] connPills = new TextView[CONN_MODES.length];
+        for (int i = 0; i < CONN_MODES.length; i++) {
+            TextView pill = makePill(context, CONN_LABELS[i], 12.5f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(context, 36), 1f);
+            if (i < CONN_MODES.length - 1) lp.rightMargin = dp(context, 8);
+            connPills[i] = pill;
+            connRow.addView(pill, lp);
+        }
+        advBody.addView(connRow);
+
+        advBody.addView(makeText(context, "Optional OpenAI API Key override", 12f, textSecondary, false));
+        EditText openAiKeyAdv = makeInput(context, GeniusBoardConfig.getApiKey(appCtx, "openai"),
+                "sk-... (overrides ChatGPT sign-in)", true, bgInput, strokeColor, textPrimary, textSecondary);
+        advBody.addView(openAiKeyAdv, inputLp(context));
+
+        advBody.addView(makeText(context, "Debounce (ms)", 12f, textSecondary, false));
+        EditText debounceInput = makeInput(context, String.valueOf(GeniusBoardConfig.getDebounceMs(appCtx)),
+                "120", false, bgInput, strokeColor, textPrimary, textSecondary);
         debounceInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        debounceInput.setText(String.valueOf(GeniusBoardConfig.getDebounceMs(appCtx)));
-        debounceInput.setSingleLine(true);
-        root.addView(debounceInput);
+        advBody.addView(debounceInput, inputLp(context));
 
-        // Local Backend URL
-        root.addView(makeLabel(context, "Local Backend URL (for local mode / fallback)"));
-        EditText urlInput = new EditText(context);
-        urlInput.setText(GeniusBoardConfig.getBackendUrl(appCtx));
-        urlInput.setSingleLine(true);
-        root.addView(urlInput);
+        advBody.addView(makeText(context, "Local Backend URL", 12f, textSecondary, false));
+        EditText urlInput = makeInput(context, GeniusBoardConfig.getBackendUrl(appCtx),
+                "http://127.0.0.1:8765", false, bgInput, strokeColor, textPrimary, textSecondary);
+        advBody.addView(urlInput, inputLp(context));
 
-        TextView statusText = new TextView(context);
-        statusText.setPadding(0, dp(context, 10), 0, dp(context, 6));
-        statusText.setText("Tap 'Test Live Suggestions' to verify provider auth and latency.");
-        root.addView(statusText);
+        advCard.addView(advBody);
+        body.addView(advCard, cardLp(context));
 
-        final Runnable refreshAuthUi = () -> {
-            String prov = activeProvider[0];
-            String savedKey = GeniusBoardConfig.getApiKey(appCtx, prov);
-            if ("openai".equals(prov)) {
-                boolean oauthSignedIn = GeniusBoardConfig.isOpenAiSignedIn(appCtx);
-                if (!savedKey.isEmpty()) {
-                    authStatusText.setText("✓ OpenAI API key saved (direct HTTPS)");
-                    authStatusText.setTextColor(Color.parseColor("#1E8E3E"));
-                } else if (oauthSignedIn) {
-                    authStatusText.setText("✓ Signed in with OpenAI (ChatGPT OAuth)");
-                    authStatusText.setTextColor(Color.parseColor("#1E8E3E"));
-                } else {
-                    authStatusText.setText("Not signed in — tap below for one-tap ChatGPT login");
-                    authStatusText.setTextColor(Color.parseColor("#D93025"));
-                }
-                signInBtn.setText(oauthSignedIn ? "Re-sign in (OpenAI)" : "Sign in with OpenAI");
-                signOutBtn.setVisibility(oauthSignedIn ? View.VISIBLE : View.GONE);
-                apiKeyInput.setHint("Optional if signed in with ChatGPT OAuth");
-            } else if ("gemini".equals(prov)) {
-                if (!savedKey.isEmpty()) {
-                    authStatusText.setText("✓ Gemini API key saved (direct HTTPS)");
-                    authStatusText.setTextColor(Color.parseColor("#1E8E3E"));
-                } else {
-                    authStatusText.setText("No Gemini API key yet — tap below to get one");
-                    authStatusText.setTextColor(Color.parseColor("#D93025"));
-                }
-                signInBtn.setText("Sign in / Get Gemini Key");
-                signOutBtn.setVisibility(View.GONE);
-                apiKeyInput.setHint("Paste Gemini API key (AIza...)");
+        // --- Pinned Footer ---
+        LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 16));
+        footer.setBackground(roundRect(bgSheet, dp(context, 0), 0, 0));
+
+        TextView cancelBtn = makePill(context, "Cancel", 14f);
+        cancelBtn.setBackground(roundRect(bgPillOff, dp(context, 14), strokeColor, dp(context, 1)));
+        cancelBtn.setTextColor(textPrimary);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(context, 44), 1f);
+        cLp.rightMargin = dp(context, 10);
+        footer.addView(cancelBtn, cLp);
+
+        TextView saveBtn = makePill(context, "Save", 14f);
+        saveBtn.setBackground(roundRect(accent, dp(context, 14), 0, 0));
+        saveBtn.setTextColor(accentText);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        footer.addView(saveBtn, new LinearLayout.LayoutParams(0, dp(context, 44), 1f));
+        shell.addView(footer);
+
+        // --- UI refresh helpers ---
+        final Runnable refreshHeaderBadge = () -> {
+            String prov = selectedProvider[0];
+            String conn = selectedConnMode[0];
+            if (!enabledSwitch.isChecked()) {
+                statusBadge.setText("Off");
+                statusBadge.setTextColor(textSecondary);
+                statusBadge.setBackground(roundRect(bgPillOff, dp(context, 10), 0, 0));
+            } else if ("local".equals(conn)) {
+                statusBadge.setText("Local");
+                statusBadge.setTextColor(warnColor);
+                statusBadge.setBackground(roundRect(isDark ? Color.parseColor("#3B2E12") : Color.parseColor("#FEF3C7"), dp(context, 10), 0, 0));
+            } else if (GeniusBoardConfig.hasDirectCredentials(appCtx, prov)) {
+                statusBadge.setText("Connected");
+                statusBadge.setTextColor(okColor);
+                statusBadge.setBackground(roundRect(isDark ? Color.parseColor("#143322") : Color.parseColor("#DCFCE7"), dp(context, 10), 0, 0));
             } else {
-                if (!savedKey.isEmpty()) {
-                    authStatusText.setText("✓ Claude API key saved (direct HTTPS)");
-                    authStatusText.setTextColor(Color.parseColor("#1E8E3E"));
-                } else {
-                    authStatusText.setText("No Claude API key yet — tap below to get one");
-                    authStatusText.setTextColor(Color.parseColor("#D93025"));
-                }
-                signInBtn.setText("Sign in / Get Claude Key");
-                signOutBtn.setVisibility(View.GONE);
-                apiKeyInput.setHint("Paste Anthropic API key (sk-ant-...)");
+                statusBadge.setText("Sign in");
+                statusBadge.setTextColor(errColor);
+                statusBadge.setBackground(roundRect(isDark ? Color.parseColor("#3B1919") : Color.parseColor("#FEE2E2"), dp(context, 10), 0, 0));
             }
         };
 
-        final boolean[] suppressPresetSelect = {true};
-        final Runnable refreshPresetSpinner = () -> {
-            String prov = activeProvider[0];
-            String[] presets = GeniusBoardConfig.getPresetModels(prov);
-            suppressPresetSelect[0] = true;
-            modelPresetSpinner.setAdapter(new ArrayAdapter<>(
-                    context, android.R.layout.simple_spinner_dropdown_item, presets));
-            String currentModel = modelInput.getText().toString().trim();
-            int matchIdx = 0;
-            for (int i = 0; i < presets.length; i++) {
-                if (presets[i].equals(currentModel)) {
-                    matchIdx = i;
-                    break;
-                }
+        final Runnable refreshAuthSection = () -> {
+            String prov = selectedProvider[0];
+            for (int i = 0; i < PROVIDERS.length; i++) {
+                boolean active = PROVIDERS[i].equals(prov);
+                stylePill(providerPills[i], active, accent, accentText, bgPillOff, textPrimary, strokeColor);
             }
-            modelPresetSpinner.setSelection(matchIdx);
+
+            if ("openai".equals(prov)) {
+                boolean oauth = GeniusBoardConfig.isOpenAiSignedIn(appCtx);
+                String key = GeniusBoardConfig.getApiKey(appCtx, "openai");
+                if (!key.isEmpty()) {
+                    authLine.setText("✓ OpenAI API key saved (direct HTTPS)");
+                    authLine.setTextColor(okColor);
+                } else if (oauth) {
+                    authLine.setText("✓ Signed in with OpenAI (ChatGPT)");
+                    authLine.setTextColor(okColor);
+                } else {
+                    authLine.setText("Not signed in — tap below for device code login");
+                    authLine.setTextColor(errColor);
+                }
+                signInPill.setText(oauth ? "Re-sign in (OpenAI)" : "Sign in with OpenAI");
+                signOutPill.setVisibility(oauth ? View.VISIBLE : View.GONE);
+                keyWrap.setVisibility(View.GONE);
+            } else if ("gemini".equals(prov)) {
+                String key = GeniusBoardConfig.getApiKey(appCtx, "gemini");
+                authLine.setText(!key.isEmpty() ? "✓ Gemini API key saved (direct HTTPS)"
+                        : "Paste a Gemini API key from Google AI Studio");
+                authLine.setTextColor(!key.isEmpty() ? okColor : errColor);
+                signInPill.setText("Get Gemini API Key");
+                signOutPill.setVisibility(View.GONE);
+                deviceBox.setVisibility(View.GONE);
+                keyLabel.setText("Gemini API Key (AIza...)");
+                keyWrap.setVisibility(View.VISIBLE);
+            } else {
+                String key = GeniusBoardConfig.getApiKey(appCtx, "claude");
+                authLine.setText(!key.isEmpty() ? "✓ Claude API key saved (direct HTTPS)"
+                        : "Paste a Claude API key from Anthropic Console");
+                authLine.setTextColor(!key.isEmpty() ? okColor : errColor);
+                signInPill.setText("Get Claude API Key");
+                signOutPill.setVisibility(View.GONE);
+                deviceBox.setVisibility(View.GONE);
+                keyLabel.setText("Anthropic API Key (sk-ant-...)");
+                keyWrap.setVisibility(View.VISIBLE);
+            }
+            refreshHeaderBadge.run();
         };
 
-        modelPresetSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+        final Runnable refreshModelChips = new Runnable() {
             @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (suppressPresetSelect[0]) {
-                    suppressPresetSelect[0] = false;
-                    return;
-                }
-                String[] presets = GeniusBoardConfig.getPresetModels(activeProvider[0]);
-                if (position >= 0 && position < presets.length) {
-                    modelInput.setText(presets[position]);
+            public void run() {
+                modelRow.removeAllViews();
+                String[] presets = GeniusBoardConfig.getPresetModels(selectedProvider[0]);
+                String cur = modelInput.getText().toString().trim();
+                for (int i = 0; i < presets.length; i++) {
+                    final String modelId = presets[i];
+                    TextView chip = makePill(context, modelId, 12.5f);
+                    chip.setPadding(dp(context, 14), 0, dp(context, 14), 0);
+                    stylePill(chip, modelId.equals(cur), accent, accentText, bgPillOff, textPrimary, strokeColor);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 36));
+                    if (i < presets.length - 1) lp.rightMargin = dp(context, 8);
+                    chip.setOnClickListener(v -> {
+                        modelInput.setText(modelId);
+                        run();
+                    });
+                    modelRow.addView(chip, lp);
                 }
             }
+        };
 
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        signInBtn.setOnClickListener(v -> {
-            String prov = activeProvider[0];
-            if ("openai".equals(prov)) {
-                statusText.setText("Opening browser for OpenAI sign-in... Return here after approving.");
-                authStatusText.setText("Waiting for OpenAI browser sign-in...");
-                authStatusText.setTextColor(Color.parseColor("#E37400"));
-                GeniusBoardAuth.startOpenAiSignIn(context, new GeniusBoardAuth.AuthCallback() {
-                    @Override
-                    public void onSuccess(String message) {
-                        modeSpinner.setSelection(0);
-                        statusText.setText(message);
-                        refreshAuthUi.run();
-                    }
-
-                    @Override
-                    public void onError(String error) {
-                        statusText.setText(error);
-                        refreshAuthUi.run();
-                    }
-                });
-            } else if ("gemini".equals(prov)) {
-                GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.GEMINI_KEY_URL);
-                statusText.setText("Opened Google AI Studio — copy your key and paste it into API Key above.");
-            } else {
-                GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.CLAUDE_KEY_URL);
-                statusText.setText("Opened Anthropic Console — copy your key and paste it into API Key above.");
+        final Runnable refreshAcPills = () -> {
+            for (int i = 0; i < AC_MODES.length; i++) {
+                stylePill(acPills[i], AC_MODES[i].equals(selectedAcMode[0]),
+                        accent, accentText, bgPillOff, textPrimary, strokeColor);
             }
-        });
+        };
 
-        signOutBtn.setOnClickListener(v -> {
-            GeniusBoardConfig.clearOpenAiAuth(appCtx);
-            statusText.setText("Signed out of OpenAI OAuth.");
-            refreshAuthUi.run();
-        });
-
-        final boolean[] initialProviderSelection = {true};
-        providerSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (initialProviderSelection[0]) {
-                    initialProviderSelection[0] = false;
-                    return;
-                }
-                // Persist typed API key for previous provider before switching
-                GeniusBoardConfig.setApiKey(appCtx, activeProvider[0], apiKeyInput.getText().toString());
-                String nextProvider = PROVIDERS.get(position);
-                activeProvider[0] = nextProvider;
-                apiKeyInput.setText(GeniusBoardConfig.getApiKey(appCtx, nextProvider));
-                modelInput.setText(GeniusBoardConfig.defaultModelForProvider(nextProvider));
-                refreshAuthUi.run();
-                refreshPresetSpinner.run();
+        final Runnable refreshConnPills = () -> {
+            for (int i = 0; i < CONN_MODES.length; i++) {
+                stylePill(connPills[i], CONN_MODES[i].equals(selectedConnMode[0]),
+                        accent, accentText, bgPillOff, textPrimary, strokeColor);
             }
+            refreshHeaderBadge.run();
+        };
 
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        refreshAuthUi.run();
-        refreshPresetSpinner.run();
-
-        Runnable persistForm = () -> {
-            GeniusBoardConfig.setEnabled(appCtx, enabledCheck.isChecked());
-            GeniusBoardConfig.setConnectionMode(appCtx,
-                    CONNECTION_MODE_VALUES.get(modeSpinner.getSelectedItemPosition()));
-            String prov = PROVIDERS.get(providerSpinner.getSelectedItemPosition());
+        final Runnable persistForm = () -> {
+            GeniusBoardConfig.setEnabled(appCtx, enabledSwitch.isChecked());
+            GeniusBoardConfig.setShowAiBadge(appCtx, badgeSwitch.isChecked());
+            GeniusBoardConfig.setConnectionMode(appCtx, selectedConnMode[0]);
+            String prov = selectedProvider[0];
             GeniusBoardConfig.setProvider(appCtx, prov);
-            GeniusBoardConfig.setApiKey(appCtx, prov, apiKeyInput.getText().toString());
+            if ("openai".equals(prov)) {
+                GeniusBoardConfig.setApiKey(appCtx, "openai", openAiKeyAdv.getText().toString());
+            } else {
+                GeniusBoardConfig.setApiKey(appCtx, prov, apiKeyInput.getText().toString());
+                GeniusBoardConfig.setApiKey(appCtx, "openai", openAiKeyAdv.getText().toString());
+            }
             GeniusBoardConfig.setModel(appCtx, modelInput.getText().toString());
-            GeniusBoardConfig.setAutocorrectMode(appCtx,
-                    AUTOCORRECT_MODES.get(acSpinner.getSelectedItemPosition()));
+            GeniusBoardConfig.setAutocorrectMode(appCtx, selectedAcMode[0]);
             GeniusBoardConfig.setBackendUrl(appCtx, urlInput.getText().toString());
             try {
                 GeniusBoardConfig.setDebounceMs(appCtx,
@@ -315,52 +458,296 @@ public final class GeniusBoardSettingsDialog {
             } catch (NumberFormatException ignored) {}
         };
 
-        Button testBtn = new Button(context);
-        testBtn.setText("Test Live Suggestions");
+        // --- Wire listeners ---
+        enabledSwitch.setOnCheckedChangeListener((b, c) -> refreshHeaderBadge.run());
+
+        for (int i = 0; i < PROVIDERS.length; i++) {
+            final String nextProv = PROVIDERS[i];
+            providerPills[i].setOnClickListener(v -> {
+                if (nextProv.equals(selectedProvider[0])) return;
+                // Save previous provider's key
+                if ("openai".equals(selectedProvider[0])) {
+                    GeniusBoardConfig.setApiKey(appCtx, "openai", openAiKeyAdv.getText().toString());
+                } else {
+                    GeniusBoardConfig.setApiKey(appCtx, selectedProvider[0], apiKeyInput.getText().toString());
+                }
+                selectedProvider[0] = nextProv;
+                apiKeyInput.setText(GeniusBoardConfig.getApiKey(appCtx, nextProv));
+                modelInput.setText(GeniusBoardConfig.defaultModelForProvider(nextProv));
+                refreshAuthSection.run();
+                refreshModelChips.run();
+            });
+        }
+
+        for (int i = 0; i < AC_MODES.length; i++) {
+            final String mode = AC_MODES[i];
+            acPills[i].setOnClickListener(v -> {
+                selectedAcMode[0] = mode;
+                refreshAcPills.run();
+            });
+        }
+
+        for (int i = 0; i < CONN_MODES.length; i++) {
+            final String mode = CONN_MODES[i];
+            connPills[i].setOnClickListener(v -> {
+                selectedConnMode[0] = mode;
+                refreshConnPills.run();
+            });
+        }
+
+        advToggle.setOnClickListener(v -> {
+            advancedOpen[0] = !advancedOpen[0];
+            advBody.setVisibility(advancedOpen[0] ? View.VISIBLE : View.GONE);
+            advToggle.setText(advancedOpen[0] ? "Advanced Settings ▾" : "Advanced Settings ▸");
+        });
+
+        signInPill.setOnClickListener(v -> {
+            String prov = selectedProvider[0];
+            if ("openai".equals(prov)) {
+                authLine.setText("Requesting OpenAI device code...");
+                authLine.setTextColor(warnColor);
+                testResult.setText("Starting OpenAI device code sign-in...");
+                GeniusBoardAuth.startOpenAiDeviceSignIn(context, new GeniusBoardAuth.DeviceAuthCallback() {
+                    @Override
+                    public void onCodeReady(String userCode, String verifyUrl) {
+                        pendingDeviceCode[0] = userCode;
+                        deviceCodeView.setText(userCode);
+                        deviceBox.setVisibility(View.VISIBLE);
+                        authLine.setText("Waiting for approval in browser...");
+                        authLine.setTextColor(warnColor);
+                        testResult.setText("Code " + userCode + " copied! Paste it in the browser page that just opened.");
+                        testResult.setTextColor(textSecondary);
+                    }
+
+                    @Override
+                    public void onSuccess(String message) {
+                        pendingDeviceCode[0] = "";
+                        deviceBox.setVisibility(View.GONE);
+                        selectedConnMode[0] = "direct";
+                        refreshConnPills.run();
+                        refreshAuthSection.run();
+                        testResult.setText(message);
+                        testResult.setTextColor(okColor);
+                        if (onSaved != null) onSaved.run();
+                    }
+
+                    @Override
+                    public void onError(String error) {
+                        pendingDeviceCode[0] = "";
+                        deviceBox.setVisibility(View.GONE);
+                        refreshAuthSection.run();
+                        testResult.setText(error);
+                        testResult.setTextColor(errColor);
+                    }
+                });
+            } else if ("gemini".equals(prov)) {
+                GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.GEMINI_KEY_URL);
+                testResult.setText("Opened Google AI Studio — copy your key and paste it above.");
+            } else {
+                GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.CLAUDE_KEY_URL);
+                testResult.setText("Opened Anthropic Console — copy your key and paste it above.");
+            }
+        });
+
+        copyOpenPill.setOnClickListener(v -> {
+            if (!pendingDeviceCode[0].isEmpty()) {
+                GeniusBoardAuth.copyToClipboard(appCtx, "OpenAI sign-in code", pendingDeviceCode[0]);
+            }
+            GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.OPENAI_DEVICE_VERIFY_URL);
+        });
+
+        checkPollPill.setOnClickListener(v -> {
+            authLine.setText("Checking approval status...");
+            authLine.setTextColor(warnColor);
+            GeniusBoardAuth.nudgeDevicePoll();
+        });
+
+        shell.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (hasFocus && !pendingDeviceCode[0].isEmpty()) {
+                GeniusBoardAuth.nudgeDevicePoll();
+            }
+        });
+
+        signOutPill.setOnClickListener(v -> {
+            GeniusBoardAuth.cancelPendingSignIn();
+            GeniusBoardConfig.clearOpenAiAuth(appCtx);
+            pendingDeviceCode[0] = "";
+            deviceBox.setVisibility(View.GONE);
+            refreshAuthSection.run();
+            testResult.setText("Signed out of OpenAI.");
+            if (onSaved != null) onSaved.run();
+        });
+
         testBtn.setOnClickListener(v -> {
             persistForm.run();
-            refreshAuthUi.run();
-            statusText.setText("Testing live autocomplete...");
+            refreshAuthSection.run();
+            testResult.setText("Testing live suggestions...");
+            testResult.setTextColor(warnColor);
             IO_EXECUTOR.execute(() -> {
                 String res = GeniusBoardClient.testLiveConnection(appCtx);
-                MAIN_HANDLER.post(() -> statusText.setText(res));
+                boolean ok = res.startsWith("Connected");
+                MAIN_HANDLER.post(() -> {
+                    testResult.setText(res);
+                    testResult.setTextColor(ok ? okColor : errColor);
+                });
             });
         });
-        root.addView(testBtn);
 
-        AlertDialog dialog = new AlertDialog.Builder(context)
-                .setTitle("GeniusBoard LLM Settings")
-                .setView(scrollView)
-                .setPositiveButton("Save", (d, which) -> {
-                    persistForm.run();
-                    if (onSaved != null) onSaved.run();
-                })
-                .setNegativeButton("Cancel", null)
-                .create();
+        cancelBtn.setOnClickListener(v -> {
+            if (pendingDeviceCode[0].isEmpty()) {
+                GeniusBoardAuth.cancelPendingSignIn();
+            }
+            dialog.dismiss();
+        });
 
-        if (windowToken != null) {
-            Window window = dialog.getWindow();
-            if (window != null) {
+        saveBtn.setOnClickListener(v -> {
+            persistForm.run();
+            if (onSaved != null) onSaved.run();
+            dialog.dismiss();
+        });
+
+        // Initial render
+        refreshAuthSection.run();
+        refreshModelChips.run();
+        refreshAcPills.run();
+        refreshConnPills.run();
+
+        dialog.setContentView(shell);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            DisplayMetrics dm = context.getResources().getDisplayMetrics();
+            int w = (int) (dm.widthPixels * 0.94f);
+            int h = (int) (dm.heightPixels * 0.86f);
+            if (windowToken != null) {
                 WindowManager.LayoutParams lp = window.getAttributes();
                 lp.token = windowToken;
                 lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
                 window.setAttributes(lp);
                 window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
             }
+            window.setLayout(w, h);
         }
         dialog.show();
     }
 
-    private static TextView makeLabel(Context context, String text) {
-        TextView tv = new TextView(context);
-        tv.setText(text);
-        tv.setPadding(0, dp(context, 10), 0, dp(context, 2));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+    private static LinearLayout makeCard(Context ctx, int bg, int stroke) {
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(ctx, 16), dp(ctx, 14), dp(ctx, 16), dp(ctx, 14));
+        card.setBackground(roundRect(bg, dp(ctx, 16), stroke, dp(ctx, 1)));
+        return card;
+    }
+
+    private static LinearLayout.LayoutParams cardLp(Context ctx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(ctx, 12);
+        return lp;
+    }
+
+    private static LinearLayout.LayoutParams inputLp(Context ctx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 42));
+        lp.topMargin = dp(ctx, 4);
+        lp.bottomMargin = dp(ctx, 8);
+        return lp;
+    }
+
+    private static View makeDivider(Context ctx, int color) {
+        View v = new View(ctx);
+        v.setBackgroundColor(color);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1));
+        lp.topMargin = dp(ctx, 10);
+        lp.bottomMargin = dp(ctx, 10);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private static Switch makeSwitch(Context ctx, String text, boolean checked, int textColor, int accent, int offTrack) {
+        Switch sw = new Switch(ctx);
+        sw.setText(text);
+        sw.setTextColor(textColor);
+        sw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        sw.setChecked(checked);
+        sw.setMinHeight(dp(ctx, 36));
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{-android.R.attr.state_checked}
+        };
+        sw.setThumbTintList(new ColorStateList(states, new int[]{Color.WHITE, Color.parseColor("#E0E3E8")}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{accent, offTrack}));
+        return sw;
+    }
+
+    private static TextView makeSectionTitle(Context ctx, String text, int color) {
+        TextView tv = makeText(ctx, text, 11f, color, true);
+        tv.setLetterSpacing(0.08f);
         return tv;
     }
 
-    private static int dp(Context context, int value) {
+    private static TextView makeText(Context ctx, String text, float sp, int color, boolean bold) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTextColor(color);
+        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        return tv;
+    }
+
+    private static TextView makePill(Context ctx, String text, float sp) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        return tv;
+    }
+
+    private static void stylePill(TextView pill, boolean selected, int accent, int accentText,
+                                  int bgOff, int textOff, int stroke) {
+        if (selected) {
+            pill.setBackground(roundRect(accent, dp(pill.getContext(), 12), 0, 0));
+            pill.setTextColor(accentText);
+            pill.setTypeface(Typeface.DEFAULT_BOLD);
+        } else {
+            pill.setBackground(roundRect(bgOff, dp(pill.getContext(), 12), stroke, dp(pill.getContext(), 1)));
+            pill.setTextColor(textOff);
+            pill.setTypeface(Typeface.DEFAULT);
+        }
+    }
+
+    private static EditText makeInput(Context ctx, String value, String hint, boolean password,
+                                      int bg, int stroke, int textColor, int hintColor) {
+        EditText et = new EditText(ctx);
+        et.setText(value == null ? "" : value);
+        et.setHint(hint);
+        et.setTextColor(textColor);
+        et.setHintTextColor(hintColor);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        et.setSingleLine(true);
+        et.setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0);
+        et.setBackground(roundRect(bg, dp(ctx, 10), stroke, dp(ctx, 1)));
+        if (password) {
+            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        }
+        return et;
+    }
+
+    private static GradientDrawable roundRect(int fill, int radius, int strokeColor, int strokeWidth) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        if (strokeWidth > 0) {
+            d.setStroke(strokeWidth, strokeColor);
+        }
+        return d;
+    }
+
+    private static int dp(Context ctx, int value) {
         return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, context.getResources().getDisplayMetrics());
+                TypedValue.COMPLEX_UNIT_DIP, value, ctx.getResources().getDisplayMetrics());
     }
 }

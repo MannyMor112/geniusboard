@@ -6,11 +6,12 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
 
 ## Features
 
-- **Native 3-Slot Suggestion Bar (Zero Extra Banners):** Populates Gboard's existing `LatinFixedCountCandidatesHolderView` directly and intercepts taps inside Gboard's candidate-select handler. Stock suggestions stay visible while the LLM responds.
+- **Native 3-Slot Suggestion Bar (Zero Extra Banners):** Populates Gboard's existing `LatinFixedCountCandidatesHolderView` directly and intercepts taps inside Gboard's candidate-select handler. Stock suggestions stay visible while the LLM responds, and AI suggestions carry a toggleable `✦ ` badge (stripped on insert) so you can tell when the LLM is active.
+- **Native Settings Row & Material You Sheet:** Adds a native `✦ GeniusBoard LLM` row at the top of Gboard Settings (no floating button) that opens a high-contrast pill-chip settings dialog with live `Last AI suggestion` telemetry.
 - **Built-in Standalone Sign-In (`direct` mode, default):** Talks directly to provider HTTPS endpoints from inside Gboard so it never gets "unplugged" when Termux restarts:
-  - **OpenAI (ChatGPT OAuth PKCE):** Tap **Sign in with OpenAI** in Gboard Settings → `✦ GeniusBoard LLM` to sign in via your browser (with automatic token refresh). Or paste an `OPENAI_API_KEY`.
-  - **Gemini:** Tap **Sign in / Get Gemini Key** to grab a key from Google AI Studio and paste it in (default `gemini-2.5-flash-lite`).
-  - **Claude:** Tap **Sign in / Get Claude Key** to grab a key from Anthropic Console and paste it in (default `claude-haiku-4-5`).
+  - **OpenAI (ChatGPT Device Code auth):** Tap **Sign in with OpenAI** in Gboard Settings → `✦ GeniusBoard LLM` to generate and auto-copy a one-time code, then approve at `auth.openai.com/codex/device` (with automatic token refresh). Or paste an `OPENAI_API_KEY` under Advanced Settings.
+  - **Gemini:** Tap **Get Gemini API Key** to grab a key from Google AI Studio and paste it in (default `gemini-2.5-flash-lite`).
+  - **Claude:** Tap **Get Claude API Key** to grab a key from Anthropic Console and paste it in (default `claude-haiku-4-5`).
 - **Model Presets & Fast Latency:**
   - Preset picker includes `gpt-6-luna`, `gpt-5.6-luna`, `gpt-6.1-terra`, `gpt-5.6-terra`, `gpt-6.2-sol`, `gemini-2.5-flash-lite`, `gemini-2.5-flash`, `claude-haiku-4-5`, `claude-sonnet-4-6` (custom model IDs also supported).
   - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, early SSE stream exit, in-flight request cancellation, and a 128-entry on-device LRU cache.
@@ -24,7 +25,7 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
 2. Add this repository URL:
    `https://github.com/MannyMor112/geniusboard`
 3. Select **Gboard**, keep **GeniusBoard LLM** and **Install side-by-side (GeniusBoard)** enabled, and patch.
-4. Open GeniusBoard settings (`✦ GeniusBoard LLM` button in Gboard Settings), tap **Sign in with OpenAI** (or paste a Gemini/Claude API key), pick your model preset, and tap **Test Live Suggestions**.
+4. Open **Gboard Settings** → **✦ GeniusBoard LLM** (top row), tap **Sign in with OpenAI** (or paste a Gemini/Claude API key), pick your model preset, and tap **Test Live Suggestions**.
 
 ## Optional Local Backend (Termux / Linux)
 

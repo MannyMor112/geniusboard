@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 public final class GeniusBoardConfig {
     private static final String PREFS_NAME = "geniusboard_prefs";
     private static final String KEY_ENABLED = "enabled";
+    private static final String KEY_SHOW_AI_BADGE = "show_ai_badge";
     private static final String KEY_CONNECTION_MODE = "connection_mode";
     private static final String KEY_BACKEND_URL = "backend_url";
     private static final String KEY_PROVIDER = "provider";
@@ -39,6 +40,14 @@ public final class GeniusBoardConfig {
 
     public static void setEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
+    }
+
+    public static boolean isShowAiBadge(Context context) {
+        return prefs(context).getBoolean(KEY_SHOW_AI_BADGE, true);
+    }
+
+    public static void setShowAiBadge(Context context, boolean show) {
+        prefs(context).edit().putBoolean(KEY_SHOW_AI_BADGE, show).apply();
     }
 
     public static String getConnectionMode(Context context) {

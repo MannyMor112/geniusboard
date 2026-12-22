@@ -12,13 +12,14 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val HOOK_CLASS = "Lapp/geniusboard/extension/GeniusBoardHook;"
 
 @Suppress("unused")
 val geniusBoardLlmPatch = patch(
     name = "GeniusBoard LLM",
-    description = "Injects LLM autocomplete and autocorrect (built-in OpenAI OAuth sign-in, direct Gemini/Claude API keys, or optional Termux backend) into Gboard's native suggestion bar.",
+    description = "Injects LLM autocomplete and autocorrect (OpenAI device-code sign-in, direct Gemini/Claude API keys, or optional Termux backend) into Gboard's native suggestion bar with a native settings row.",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
@@ -227,13 +228,80 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 8. SettingsActivity.onCreate(Bundle) -> inject GeniusBoard settings button
+        // 8. SettingsActivity.onCreate(Bundle) -> remember Activity context for dialogs
         SettingsActivityOnCreateFingerprint.method.addInstructions(
             0,
             """
                 invoke-static { p0 }, $HOOK_CLASS->onSettingsActivityCreate(Landroid/app/Activity;)V
             """
         )
+
+        // 8b. Insert a native Gboard Settings row at the top of PreferenceHeaderFragment (no floating FAB!)
+        val prefHeaderInstructions = PreferenceHeaderInitFingerprint.method.implementation?.instructions
+            ?: throw PatchException("PreferenceHeaderFragment init has no implementation")
+
+        var getPrefScreenMethod: String? = null
+        var findPrefMethod: String? = null
+        var clickFieldRef: FieldReference? = null
+        for (ins in prefHeaderInstructions) {
+            if (ins !is ReferenceInstruction) continue
+            val ref = ins.reference
+            if (ref is MethodReference && ref.returnType == "Landroidx/preference/PreferenceScreen;" && getPrefScreenMethod == null) {
+                getPrefScreenMethod = ref.name
+            }
+            if (ref is MethodReference
+                && ref.definingClass == "Landroidx/preference/PreferenceGroup;"
+                && ref.returnType == "Landroidx/preference/Preference;"
+                && ref.parameterTypes == listOf("Ljava/lang/CharSequence;")
+                && findPrefMethod == null
+            ) {
+                findPrefMethod = ref.name
+            }
+            if (ins.opcode == Opcode.IPUT_OBJECT && ref is FieldReference && ref.definingClass == "Landroidx/preference/Preference;" && clickFieldRef == null) {
+                clickFieldRef = ref
+            }
+        }
+        if (getPrefScreenMethod == null || findPrefMethod == null || clickFieldRef == null) {
+            throw PatchException(
+                "Failed to resolve PreferenceHeaderFragment bindings: getPrefScreen=$getPrefScreenMethod, findPref=$findPrefMethod, clickField=$clickFieldRef"
+            )
+        }
+
+        val setSummaryMethod = PreferenceSetSummaryFingerprint.method.name
+        val setTitleMethod = PreferenceSetSummaryFingerprint.originalClassDef.methods.firstOrNull {
+            it.parameterTypes == listOf("Ljava/lang/CharSequence;") && it.returnType == "V" && it.name != setSummaryMethod
+        }?.name ?: throw PatchException("Failed to resolve Preference.setTitle(CharSequence)V")
+        val setKeyMethod = PreferenceSetKeyFingerprint.method.name
+
+        val addPrefMethod = PreferenceGroupAddFingerprint.method.name
+        val clickInterfaceJava = clickFieldRef.type.removePrefix("L").removeSuffix(";").replace('/', '.')
+        val prefBindings = listOf(
+            getPrefScreenMethod,
+            setTitleMethod,
+            setSummaryMethod,
+            setKeyMethod,
+            findPrefMethod,
+            addPrefMethod,
+            clickFieldRef.name,
+            clickInterfaceJava
+        ).joinToString("|")
+
+        PreferenceHeaderInitFingerprint.method.apply {
+            val returnIndices = implementation!!.instructions
+                .withIndex()
+                .filter { it.value.opcode == Opcode.RETURN_VOID }
+                .map { it.index }
+                .reversed()
+            for (idx in returnIndices) {
+                addInstructions(
+                    idx,
+                    """
+                        const-string v0, "$prefBindings"
+                        invoke-static { p0, v0 }, $HOOK_CLASS->onPreferenceHeaderCreated(Ljava/lang/Object;Ljava/lang/String;)V
+                    """
+                )
+            }
+        }
 
         // 9. Bypass Gboard's internal APK signing certificate check so re-signed builds run cleanly
         ApkSignatureCheckFingerprint.method.replaceInstruction(

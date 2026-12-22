@@ -2,27 +2,20 @@ package app.geniusboard.extension;
 
 import android.app.Activity;
 import android.content.Context;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
-import android.widget.FrameLayout;
-import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -71,15 +64,17 @@ public final class GeniusBoardHook {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
     private static final AtomicLong REQUEST_SEQ = new AtomicLong(0);
+    private static final String GENIUS_PREF_KEY = "geniusboard_llm_settings";
     private static final Map<Object, CandidateAction> GENIUS_CANDIDATES =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     private static WeakReference<InputMethodService> serviceRef = new WeakReference<>(null);
     private static WeakReference<View> candidatesHolderRef = new WeakReference<>(null);
+    private static WeakReference<Activity> settingsActivityRef = new WeakReference<>(null);
 
     // Native Gboard reflection bridge (resolved dynamically at patch time)
     private static volatile boolean nativeBridgeReady = false;
-    private static Constructor<?> builderCtor;
+    private static java.lang.reflect.Constructor<?> builderCtor;
     private static Method builderBuildMethod;
     private static Field fText;
     private static Field fContentDesc;
@@ -94,6 +89,12 @@ public final class GeniusBoardHook {
     private static volatile boolean applyingLlmCandidates = false;
     private static volatile CachedSuggestions cachedSuggestions = null;
 
+    // Live telemetry shown in Settings UI
+    private static volatile long lastSuccessWallMs = 0L;
+    private static volatile long lastSuccessLatencyMs = 0L;
+    private static volatile String lastSuccessModel = "";
+    private static volatile String lastSuccessPreview = "";
+
     private static Runnable pendingDebounce;
     private static boolean sensitiveField = false;
     private static volatile boolean suppressNextSelection = false;
@@ -103,6 +104,16 @@ public final class GeniusBoardHook {
     private static String lastTrailingDelimiter = "";
 
     private GeniusBoardHook() {}
+
+    public static String getLastStatusSummary(Context ctx) {
+        if (lastSuccessWallMs <= 0L) {
+            return "No AI suggestions yet this session.";
+        }
+        long ageSec = Math.max(0L, (System.currentTimeMillis() - lastSuccessWallMs) / 1000L);
+        String age = ageSec < 60 ? (ageSec + "s ago") : ((ageSec / 60) + "m ago");
+        return "Last AI suggestion: " + age + " · " + lastSuccessLatencyMs + " ms · "
+                + lastSuccessModel + " (" + lastSuccessPreview + ")";
+    }
 
     public static void onServiceCreate(InputMethodService service, String nativeBindings) {
         serviceRef = new WeakReference<>(service);
@@ -184,8 +195,6 @@ public final class GeniusBoardHook {
 
     /**
      * Called from LatinFixedCountCandidatesHolderView.appendCandidatesInternal(List, ArrayList).
-     * Leaves stock candidates visible while the LLM responds, and restores fresh LLM candidates
-     * if a delayed stock update tries to clobber them for the exact same cursor text.
      */
     public static void onStockCandidatesBound(View holder, List<?> candidates) {
         if (holder == null) return;
@@ -214,11 +223,6 @@ public final class GeniusBoardHook {
         }
     }
 
-    /**
-     * Called from Gboard's InputMethodService candidate selection handler right after extracting
-     * the tapped Candidate object. Returning true consumes the tap so Delight5 ignores synthetic
-     * GeniusBoard candidates; returning false lets Gboard handle stock candidates normally.
-     */
     public static boolean onCandidateSelected(Object candidateObj) {
         if (candidateObj == null) return false;
         CandidateAction action = GENIUS_CANDIDATES.get(candidateObj);
@@ -319,38 +323,167 @@ public final class GeniusBoardHook {
 
     public static void onSettingsActivityCreate(Activity activity) {
         if (activity == null) return;
-        MAIN_HANDLER.post(() -> {
-            try {
-                ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
-                View content = decor.findViewById(android.R.id.content);
-                if (!(content instanceof FrameLayout)) return;
+        settingsActivityRef = new WeakReference<>(activity);
+    }
 
-                TextView fab = new TextView(activity);
-                fab.setText("✦ GeniusBoard LLM");
-                fab.setTextColor(Color.WHITE);
-                fab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-                fab.setGravity(Gravity.CENTER);
-                int padH = dp(activity, 16);
-                int padV = dp(activity, 10);
-                fab.setPadding(padH, padV, padH, padV);
-
-                GradientDrawable bg = new GradientDrawable();
-                bg.setColor(Color.parseColor("#1A73E8"));
-                bg.setCornerRadius(dp(activity, 24));
-                fab.setBackground(bg);
-                fab.setElevation(dp(activity, 6));
-                fab.setOnClickListener(v -> GeniusBoardSettingsDialog.show(activity, null, null));
-
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.gravity = Gravity.BOTTOM | Gravity.END;
-                lp.rightMargin = dp(activity, 18);
-                lp.bottomMargin = dp(activity, 24);
-                ((FrameLayout) content).addView(fab, lp);
-            } catch (Throwable t) {
-                Log.e(TAG, "Failed to attach GeniusBoard button to SettingsActivity", t);
+    /**
+     * Called at the end of PreferenceHeaderFragment.aD() to insert a native Gboard Settings row
+     * at the very top of the settings screen (no floating button covering Privacy!).
+     */
+    public static void onPreferenceHeaderCreated(Object fragment, String prefBindings) {
+        if (fragment == null || prefBindings == null || prefBindings.isEmpty()) return;
+        try {
+            String[] parts = prefBindings.split("\\|");
+            if (parts.length != 8) {
+                Log.e(TAG, "Invalid prefBindings count: " + parts.length);
+                return;
             }
-        });
+            String getPrefScreenMethodName = parts[0];
+            String setTitleMethodName = parts[1];
+            String setSummaryMethodName = parts[2];
+            String setKeyMethodName = parts[3];
+            String findPrefMethodName = parts[4];
+            String addPrefMethodName = parts[5];
+            String clickFieldName = parts[6];
+            String clickInterfaceName = parts[7];
+
+            ClassLoader cl = fragment.getClass().getClassLoader();
+            Method getPrefScreen = findMethod(fragment.getClass(), getPrefScreenMethodName);
+            if (getPrefScreen == null) {
+                Log.e(TAG, "Could not locate getPreferenceScreen method: " + getPrefScreenMethodName);
+                return;
+            }
+            Object prefScreen = getPrefScreen.invoke(fragment);
+            if (prefScreen == null) return;
+
+            Context ctx = findContextField(prefScreen);
+            if (ctx == null) {
+                ctx = settingsActivityRef.get();
+            }
+            if (ctx == null) return;
+
+            Class<?> prefClass = Class.forName("androidx.preference.Preference", false, cl);
+            Method setTitle = findMethod(prefClass, setTitleMethodName, CharSequence.class);
+            Method setSummary = findMethod(prefClass, setSummaryMethodName, CharSequence.class);
+            Method setKey = findMethod(prefClass, setKeyMethodName, String.class);
+            Method findPref = findMethod(prefScreen.getClass(), findPrefMethodName, CharSequence.class);
+            if (setTitle == null || setSummary == null || setKey == null || findPref == null) {
+                Log.e(TAG, "Could not locate Preference title/summary/key/find methods");
+                return;
+            }
+
+            final Context summaryCtx = ctx.getApplicationContext();
+            Object existing = findPref.invoke(prefScreen, GENIUS_PREF_KEY);
+            if (existing != null) {
+                setSummary.invoke(existing, buildSettingsRowSummary(summaryCtx));
+                return;
+            }
+
+            Object pref = prefClass.getDeclaredConstructor(Context.class).newInstance(ctx);
+            setKey.invoke(pref, GENIUS_PREF_KEY);
+
+            final Runnable updateSummary = () -> {
+                try {
+                    setSummary.invoke(pref, buildSettingsRowSummary(summaryCtx));
+                } catch (Throwable ignored) {}
+            };
+
+            setTitle.invoke(pref, "✦ GeniusBoard LLM");
+            updateSummary.run();
+
+            // Set order field (default Integer.MAX_VALUE) to -100 so row sits cleanly at the top
+            for (Field f : prefClass.getDeclaredFields()) {
+                if (f.getType() == int.class) {
+                    f.setAccessible(true);
+                    try {
+                        if (f.getInt(pref) == Integer.MAX_VALUE) {
+                            f.setInt(pref, -100);
+                            break;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            Class<?> clickIface = Class.forName(clickInterfaceName, false, cl);
+            Field clickField = prefClass.getDeclaredField(clickFieldName);
+            clickField.setAccessible(true);
+
+            final Context dialogCtx = (settingsActivityRef.get() != null) ? settingsActivityRef.get() : ctx;
+            Object clickProxy = Proxy.newProxyInstance(
+                    cl,
+                    new Class<?>[]{clickIface},
+                    (proxy, method, args) -> {
+                        String mName = method.getName();
+                        if ("equals".equals(mName)) return proxy == (args != null && args.length > 0 ? args[0] : null);
+                        if ("hashCode".equals(mName)) return System.identityHashCode(proxy);
+                        if ("toString".equals(mName)) return "GeniusBoardPrefClickListener";
+                        Context targetCtx = settingsActivityRef.get() != null ? settingsActivityRef.get() : dialogCtx;
+                        MAIN_HANDLER.post(() -> GeniusBoardSettingsDialog.show(targetCtx, null, updateSummary));
+                        return method.getReturnType() == boolean.class ? Boolean.TRUE : null;
+                    }
+            );
+            clickField.set(pref, clickProxy);
+
+            Method addPref = findMethod(prefScreen.getClass(), addPrefMethodName, prefClass);
+            if (addPref == null) {
+                Log.e(TAG, "Could not locate PreferenceGroup.addPreference: " + addPrefMethodName);
+                return;
+            }
+            addPref.invoke(prefScreen, pref);
+            Log.i(TAG, "Added native GeniusBoard LLM row to Gboard Settings (key=" + GENIUS_PREF_KEY + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to add native settings row", t);
+        }
+    }
+
+    private static String buildSettingsRowSummary(Context ctx) {
+        if (!GeniusBoardConfig.isEnabled(ctx)) {
+            return "Disabled · Tap to configure";
+        }
+        String provider = GeniusBoardConfig.getProvider(ctx);
+        String label = "gemini".equals(provider) ? "Gemini" : ("claude".equals(provider) ? "Claude" : "OpenAI");
+        String model = GeniusBoardConfig.getModel(ctx);
+        String mode = GeniusBoardConfig.getConnectionMode(ctx);
+        String status;
+        if ("local".equals(mode)) {
+            status = "Local Termux";
+        } else if (GeniusBoardConfig.hasDirectCredentials(ctx, provider)) {
+            status = "Signed in";
+        } else {
+            status = "Tap to sign in";
+        }
+        return label + " · " + model + " · " + status;
+    }
+
+    private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        Class<?> cur = cls;
+        while (cur != null && cur != Object.class) {
+            try {
+                Method m = cur.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static Context findContextField(Object obj) {
+        Class<?> cur = obj.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field f : cur.getDeclaredFields()) {
+                if (Context.class.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    try {
+                        Object val = f.get(obj);
+                        if (val instanceof Context) return (Context) val;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return null;
     }
 
     private static void dispatchSuggest(
@@ -364,6 +497,8 @@ public final class GeniusBoardHook {
 
         final Context appCtx = service.getApplicationContext();
         final String acMode = GeniusBoardConfig.getAutocorrectMode(appCtx);
+        final String model = GeniusBoardConfig.getModel(appCtx);
+        final boolean showBadge = GeniusBoardConfig.isShowAiBadge(appCtx);
         final String currentWord = extractTrailingWord(textBefore);
 
         EXECUTOR.execute(() -> {
@@ -378,6 +513,18 @@ public final class GeniusBoardHook {
                     + (res.error != null ? " err=" + res.error : ""));
 
             if (!res.ok) return;
+
+            if (!res.completions.isEmpty()) {
+                StringBuilder preview = new StringBuilder();
+                for (int i = 0; i < Math.min(3, res.completions.size()); i++) {
+                    if (i > 0) preview.append(", ");
+                    preview.append(res.completions.get(i));
+                }
+                lastSuccessWallMs = System.currentTimeMillis();
+                lastSuccessLatencyMs = res.latencyMs;
+                lastSuccessModel = model;
+                lastSuccessPreview = preview.toString();
+            }
 
             MAIN_HANDLER.post(() -> {
                 if (REQUEST_SEQ.get() != seq) return;
@@ -408,10 +555,11 @@ public final class GeniusBoardHook {
                         ));
                     }
                 } else if ("suggest".equals(acMode) && res.autocorrect != null) {
+                    String repl = res.autocorrect.replacement;
                     actions.add(new CandidateAction(
                             ActionType.AUTOCORRECT,
-                            res.autocorrect.replacement,
-                            res.autocorrect.replacement,
+                            showBadge ? ("✦ " + repl) : repl,
+                            repl,
                             res.autocorrect.original
                     ));
                 }
@@ -421,7 +569,8 @@ public final class GeniusBoardHook {
                     if (completion == null) continue;
                     String trimmed = completion.trim();
                     if (trimmed.isEmpty()) continue;
-                    actions.add(new CandidateAction(ActionType.COMPLETION, trimmed, trimmed, null));
+                    String display = showBadge ? ("✦ " + trimmed) : trimmed;
+                    actions.add(new CandidateAction(ActionType.COMPLETION, display, trimmed, null));
                 }
 
                 if (actions.isEmpty()) return;
@@ -436,7 +585,12 @@ public final class GeniusBoardHook {
     private static void pushToNativeHolder(List<CandidateAction> actions) {
         if (!nativeBridgeReady || actions == null || actions.isEmpty()) return;
         View holder = candidatesHolderRef.get();
-        if (holder == null || !holder.isShown() || holder.getVisibility() != View.VISIBLE) return;
+        if (holder == null || !holder.isShown() || holder.getVisibility() != View.VISIBLE) {
+            Log.i(TAG, "skip inject: holder=" + (holder != null)
+                    + " shown=" + (holder != null && holder.isShown())
+                    + " vis=" + (holder != null ? holder.getVisibility() : -1));
+            return;
+        }
         if (!ensureHolderMethods(holder)) return;
 
         try {
@@ -446,7 +600,7 @@ public final class GeniusBoardHook {
                 CandidateAction action = actions.get(i);
                 Object builder = builderCtor.newInstance();
                 fText.set(builder, action.displayText);
-                fContentDesc.set(builder, action.displayText);
+                fContentDesc.set(builder, action.text);
                 fAutoCorrect.set(builder, action.type == ActionType.AUTOCORRECT);
                 fRank.set(builder, i);
                 fPos.set(builder, i);
@@ -466,6 +620,7 @@ public final class GeniusBoardHook {
             } finally {
                 applyingLlmCandidates = false;
             }
+            Log.i(TAG, "injected " + nativeCandidates.size() + " native candidates");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to inject candidates into native holder", t);
         }
@@ -494,7 +649,6 @@ public final class GeniusBoardHook {
         ic.endBatchEdit();
         clearUndoState();
 
-        // Immediately fetch next-word LLM completions for continuous autocomplete
         final String nextBefore = (partial.isEmpty()
                 ? (before.isEmpty() || Character.isWhitespace(before.charAt(before.length() - 1)) ? before : before + " ")
                 : before.substring(0, before.length() - partial.length())) + completion + " ";
@@ -615,10 +769,5 @@ public final class GeniusBoardHook {
             i--;
         }
         return text.substring(i + 1);
-    }
-
-    private static int dp(Context context, int value) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, context.getResources().getDisplayMetrics());
     }
 }
