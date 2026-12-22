@@ -4,11 +4,13 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 
@@ -51,6 +53,13 @@ public final class GeniusBoardAuth {
     private static final String EXTRA_CUSTOM_TABS_TOOLBAR_COLOR = "android.support.customtabs.extra.TOOLBAR_COLOR";
     private static final String EXTRA_CUSTOM_TABS_TITLE_VISIBILITY = "android.support.customtabs.extra.TITLE_VISIBILITY";
 
+    private static final String EXTRA_CUSTOM_TABS_INITIAL_HEIGHT =
+            "androidx.browser.customtabs.extra.INITIAL_ACTIVITY_HEIGHT_PX";
+    private static final String EXTRA_CUSTOM_TABS_RESIZE_BEHAVIOR =
+            "androidx.browser.customtabs.extra.ACTIVITY_HEIGHT_RESIZE_BEHAVIOR";
+    private static final int CUSTOM_TABS_HEIGHT_FIXED = 2;
+    private static final int SIGN_IN_REQUEST_CODE = 14550;
+
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final AtomicLong AUTH_SESSION = new AtomicLong(0);
     private static final AtomicReference<ServerSocket> ACTIVE_SERVER = new AtomicReference<>(null);
@@ -66,6 +75,8 @@ public final class GeniusBoardAuth {
     public interface OAuthCallback {
         void onAuthStarted(String authUrl);
         void onStatus(String status);
+        /** The OS is dropping connections to the callback listener while the browser is in front. */
+        void onLoopbackBlocked();
         void onSuccess(String message);
         void onError(String error);
     }
@@ -142,7 +153,12 @@ public final class GeniusBoardAuth {
         }
     }
 
-    public static void openCustomTabOrBrowser(Context context, String url) {
+    /**
+     * Opens sign-in as a fixed-height sheet over Gboard Settings. Gboard must stay partly visible: once it is fully
+     * covered, Power saving firewalls its UID (loopback included) and the OAuth callback can never reach us.
+     * Browsers honour the sheet height only when launched for a result.
+     */
+    public static void openSignInTab(Context context, String url) {
         if (context == null || url == null || url.trim().isEmpty()) return;
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
@@ -151,17 +167,105 @@ public final class GeniusBoardAuth {
             intent.putExtras(extras);
             intent.putExtra(EXTRA_CUSTOM_TABS_TOOLBAR_COLOR, 0xFF181A1F);
             intent.putExtra(EXTRA_CUSTOM_TABS_TITLE_VISIBILITY, 1);
-            if (!(context instanceof Activity)) {
+            Activity activity = findActivity(context);
+            if (activity != null) {
+                int height = (int) (context.getResources().getDisplayMetrics().heightPixels * 0.85f);
+                intent.putExtra(EXTRA_CUSTOM_TABS_INITIAL_HEIGHT, height);
+                intent.putExtra(EXTRA_CUSTOM_TABS_RESIZE_BEHAVIOR, CUSTOM_TABS_HEIGHT_FIXED);
+                activity.startActivityForResult(intent, SIGN_IN_REQUEST_CODE);
+            } else {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
             }
-            context.startActivity(intent);
         } catch (Throwable t) {
             Log.w(TAG, "Custom Tab launch failed, falling back to browser", t);
             openUrlInBrowser(context, url);
         }
     }
 
-    public static void startOpenAiSignIn(Context context, OAuthCallback callback) {
+    private static void closeSignInTab(Context context) {
+        Activity activity = findActivity(context);
+        if (activity == null) return;
+        try {
+            activity.finishActivity(SIGN_IN_REQUEST_CODE);
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not close sign-in tab", t);
+        }
+    }
+
+    private static Activity findActivity(Context context) {
+        Context c = context;
+        while (c instanceof ContextWrapper) {
+            if (c instanceof Activity) return (Activity) c;
+            c = ((ContextWrapper) c).getBaseContext();
+        }
+        return null;
+    }
+
+    public static void openAppBatterySettings(Context context) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.getPackageName(), null));
+            if (!(context instanceof Activity)) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            context.startActivity(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not open app settings", t);
+        }
+    }
+
+    /** Connects to our own listener once the browser is in front, to detect a background-network firewall. */
+    private static void checkLoopbackReachable(long session, OAuthCallback callback) {
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(3000L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (AUTH_SESSION.get() != session || activeSessionId != session || CODE_EXCHANGING.get()) return;
+            try (Socket probe = new Socket()) {
+                probe.connect(new InetSocketAddress("127.0.0.1", OPENAI_CALLBACK_PORT), 2500);
+                Log.i(TAG, "OAuth listener is reachable behind the browser");
+            } catch (IOException e) {
+                if (AUTH_SESSION.get() != session || activeSessionId != session || CODE_EXCHANGING.get()) return;
+                Log.w(TAG, "OAuth listener is blocked behind the browser: " + e.getMessage());
+                if (callback != null) MAIN_HANDLER.post(callback::onLoopbackBlocked);
+            }
+        }, "geniusboard-oauth-probe");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public static void startOpenAiSignIn(Context context, OAuthCallback uiCallback) {
+        final OAuthCallback callback = new OAuthCallback() {
+            @Override
+            public void onAuthStarted(String authUrl) {
+                uiCallback.onAuthStarted(authUrl);
+            }
+
+            @Override
+            public void onStatus(String status) {
+                uiCallback.onStatus(status);
+            }
+
+            @Override
+            public void onLoopbackBlocked() {
+                uiCallback.onLoopbackBlocked();
+            }
+
+            @Override
+            public void onSuccess(String message) {
+                closeSignInTab(context);
+                uiCallback.onSuccess(message);
+            }
+
+            @Override
+            public void onError(String error) {
+                closeSignInTab(context);
+                uiCallback.onError(error);
+            }
+        };
         final Context appCtx = context.getApplicationContext();
         closeActiveServer();
         final long session = AUTH_SESSION.incrementAndGet();
@@ -219,15 +323,15 @@ public final class GeniusBoardAuth {
 
                 MAIN_HANDLER.post(() -> {
                     if (AUTH_SESSION.get() != session) return;
-                    if (callback != null) {
-                        callback.onAuthStarted(authUrl);
-                    }
-                    openCustomTabOrBrowser(context, authUrl);
+                    callback.onAuthStarted(authUrl);
+                    openSignInTab(context, authUrl);
                 });
 
                 if (server == null) {
                     return;
                 }
+
+                checkLoopbackReachable(session, callback);
 
                 final ServerSocket serverRef = server;
                 long deadline = System.currentTimeMillis() + OAUTH_TIMEOUT_MS;
@@ -333,7 +437,7 @@ public final class GeniusBoardAuth {
 
             safeWriteHttpResponse(client.getOutputStream(), 200, "OK",
                     htmlPage("&#10003; Authorization received",
-                            "Tap &#10005; or Back to return to Gboard Settings and finish sign-in."));
+                            "Finishing sign-in&hellip; If this page stays open, close it to return to Gboard Settings."));
             if (AUTH_SESSION.get() != session) return;
             closeServer(serverRef);
             exchangeCodeResilient(appCtx, session, code.trim(), codeVerifier, callback);

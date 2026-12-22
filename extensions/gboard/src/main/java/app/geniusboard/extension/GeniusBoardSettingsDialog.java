@@ -26,6 +26,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -202,6 +203,17 @@ public final class GeniusBoardSettingsDialog {
         oauthBtnRow.addView(pasteFinishPill, new LinearLayout.LayoutParams(0, dp(context, 38), 1f));
 
         oauthBox.addView(oauthBtnRow);
+
+        // Shown only when the callback listener is unreachable behind the browser (e.g. Power saving)
+        TextView batteryPill = makePill(context, "Open Gboard App Info (Battery)", 13f);
+        batteryPill.setBackground(roundRect(bgPillOff, dp(context, 10), strokeColor, dp(context, 1)));
+        batteryPill.setTextColor(textPrimary);
+        batteryPill.setVisibility(View.GONE);
+        batteryPill.setOnClickListener(v -> GeniusBoardAuth.openAppBatterySettings(context));
+        LinearLayout.LayoutParams bpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 38));
+        bpLp.topMargin = dp(context, 8);
+        oauthBox.addView(batteryPill, bpLp);
         accountCard.addView(oauthBox, obLp);
 
         // API key input (shown directly for Gemini/Claude, moved/copied for OpenAI under Advanced or kept accessible)
@@ -507,6 +519,7 @@ public final class GeniusBoardSettingsDialog {
             @Override
             public void onAuthStarted(String authUrl) {
                 pendingAuthUrl[0] = authUrl;
+                batteryPill.setVisibility(View.GONE);
                 oauthBox.setVisibility(View.VISIBLE);
                 authLine.setText("Waiting for ChatGPT sign-in in browser...");
                 authLine.setTextColor(warnColor);
@@ -520,6 +533,18 @@ public final class GeniusBoardSettingsDialog {
                 authLine.setTextColor(warnColor);
                 testResult.setText(status);
                 testResult.setTextColor(warnColor);
+            }
+
+            @Override
+            public void onLoopbackBlocked() {
+                String msg = "Power saving is blocking Gboard's sign-in. Turn Power saving off, or set Gboard's "
+                        + "Battery to Unrestricted, then sign in again.";
+                batteryPill.setVisibility(View.VISIBLE);
+                authLine.setText(msg);
+                authLine.setTextColor(errColor);
+                testResult.setText(msg);
+                testResult.setTextColor(errColor);
+                Toast.makeText(appCtx, msg, Toast.LENGTH_LONG).show();
             }
 
             @Override
@@ -573,7 +598,7 @@ public final class GeniusBoardSettingsDialog {
 
         openBrowserPill.setOnClickListener(v -> {
             if (!pendingAuthUrl[0].isEmpty()) {
-                GeniusBoardAuth.openCustomTabOrBrowser(context, pendingAuthUrl[0]);
+                GeniusBoardAuth.openSignInTab(context, pendingAuthUrl[0]);
             }
         });
 
