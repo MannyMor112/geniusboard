@@ -504,6 +504,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/suggest") {
       const body = await readBody(req);
       const result = await handleSuggest(body);
+      console.log(
+        `[GeniusBoard] /suggest provider=${result.provider} model=${result.model} cached=${result.cached} ms=${result.latencyMs} completions=${JSON.stringify(result.completions)} ac=${result.autocorrect ? `${result.autocorrect.original}->${result.autocorrect.replacement}` : "none"}`
+      );
       return sendJson(res, 200, result);
     }
 
