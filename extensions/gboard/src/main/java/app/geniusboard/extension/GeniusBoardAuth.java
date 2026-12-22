@@ -6,6 +6,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -19,47 +20,86 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class GeniusBoardAuth {
     private static final String TAG = "GeniusBoardAuth";
 
     public static final String OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+    public static final String OPENAI_AUTH_URL = "https://auth.openai.com/oauth/authorize";
     public static final String OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
-    public static final String OPENAI_DEVICE_USERCODE_URL = "https://auth.openai.com/api/accounts/deviceauth/usercode";
-    public static final String OPENAI_DEVICE_TOKEN_URL = "https://auth.openai.com/api/accounts/deviceauth/token";
-    public static final String OPENAI_DEVICE_VERIFY_URL = "https://auth.openai.com/codex/device";
-    public static final String OPENAI_DEVICE_REDIRECT_URI = "https://auth.openai.com/deviceauth/callback";
+    public static final int OPENAI_CALLBACK_PORT = 1455;
+    public static final String OPENAI_REDIRECT_URI = "http://localhost:1455/auth/callback";
 
     public static final String GEMINI_KEY_URL = "https://aistudio.google.com/apikey";
     public static final String CLAUDE_KEY_URL = "https://console.anthropic.com/settings/keys";
 
-    private static final long DEVICE_AUTH_TIMEOUT_MS = 15 * 60 * 1000L;
+    private static final long OAUTH_TIMEOUT_MS = 5 * 60 * 1000L;
+    private static final String EXTRA_CUSTOM_TABS_SESSION = "android.support.customtabs.extra.SESSION";
+    private static final String EXTRA_CUSTOM_TABS_TOOLBAR_COLOR = "android.support.customtabs.extra.TOOLBAR_COLOR";
+    private static final String EXTRA_CUSTOM_TABS_TITLE_VISIBILITY = "android.support.customtabs.extra.TITLE_VISIBILITY";
+
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final AtomicLong AUTH_SESSION = new AtomicLong(0);
+    private static final AtomicReference<ServerSocket> ACTIVE_SERVER = new AtomicReference<>(null);
+    private static final AtomicBoolean CODE_EXCHANGING = new AtomicBoolean(false);
     private static final Object REFRESH_LOCK = new Object();
-    private static final Object POLL_WAKE_LOCK = new Object();
+    private static final Object EXCHANGE_WAKE_LOCK = new Object();
 
-    public interface DeviceAuthCallback {
-        void onCodeReady(String userCode, String verifyUrl);
+    private static volatile long activeSessionId = 0L;
+    private static volatile String pendingVerifier = "";
+    private static volatile String pendingState = "";
+    private static volatile String pendingAuthUrl = "";
+
+    public interface OAuthCallback {
+        void onAuthStarted(String authUrl);
+        void onStatus(String status);
         void onSuccess(String message);
         void onError(String error);
     }
 
     private GeniusBoardAuth() {}
 
-    public static void nudgeDevicePoll() {
-        synchronized (POLL_WAKE_LOCK) {
-            POLL_WAKE_LOCK.notifyAll();
+    public static void nudgePendingAuth() {
+        synchronized (EXCHANGE_WAKE_LOCK) {
+            EXCHANGE_WAKE_LOCK.notifyAll();
         }
     }
 
     public static void cancelPendingSignIn() {
         AUTH_SESSION.incrementAndGet();
-        nudgeDevicePoll();
+        clearPendingState();
+        closeActiveServer();
+        nudgePendingAuth();
+    }
+
+    private static void clearPendingState() {
+        activeSessionId = 0L;
+        pendingVerifier = "";
+        pendingState = "";
+        pendingAuthUrl = "";
+        CODE_EXCHANGING.set(false);
+    }
+
+    private static void closeActiveServer() {
+        ServerSocket prev = ACTIVE_SERVER.getAndSet(null);
+        if (prev != null) {
+            try {
+                prev.close();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static void copyToClipboard(Context context, String label, String text) {
@@ -71,6 +111,21 @@ public final class GeniusBoardAuth {
             }
         } catch (Throwable t) {
             Log.w(TAG, "Clipboard copy failed", t);
+        }
+    }
+
+    public static String readClipboardText(Context context) {
+        if (context == null) return "";
+        try {
+            ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return "";
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return "";
+            CharSequence text = clip.getItemAt(0).coerceToText(context);
+            return text == null ? "" : text.toString().trim();
+        } catch (Throwable t) {
+            Log.w(TAG, "Clipboard read failed", t);
+            return "";
         }
     }
 
@@ -87,138 +142,353 @@ public final class GeniusBoardAuth {
         }
     }
 
-    public static void startOpenAiDeviceSignIn(Context context, DeviceAuthCallback callback) {
+    public static void openCustomTabOrBrowser(Context context, String url) {
+        if (context == null || url == null || url.trim().isEmpty()) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            Bundle extras = new Bundle();
+            extras.putBinder(EXTRA_CUSTOM_TABS_SESSION, null);
+            intent.putExtras(extras);
+            intent.putExtra(EXTRA_CUSTOM_TABS_TOOLBAR_COLOR, 0xFF181A1F);
+            intent.putExtra(EXTRA_CUSTOM_TABS_TITLE_VISIBILITY, 1);
+            if (!(context instanceof Activity)) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            context.startActivity(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "Custom Tab launch failed, falling back to browser", t);
+            openUrlInBrowser(context, url);
+        }
+    }
+
+    public static void startOpenAiSignIn(Context context, OAuthCallback callback) {
         final Context appCtx = context.getApplicationContext();
+        closeActiveServer();
         final long session = AUTH_SESSION.incrementAndGet();
+        nudgePendingAuth();
+
+        final String codeVerifier = generateRandomBase64Url(32);
+        final String codeChallenge;
+        final String state = generateRandomBase64Url(16);
+        final String authUrl;
+        try {
+            codeChallenge = sha256Base64Url(codeVerifier);
+            authUrl = OPENAI_AUTH_URL
+                    + "?response_type=code"
+                    + "&client_id=" + urlEncode(OPENAI_CLIENT_ID)
+                    + "&redirect_uri=" + urlEncode(OPENAI_REDIRECT_URI)
+                    + "&scope=" + urlEncode("openid profile email offline_access")
+                    + "&code_challenge=" + urlEncode(codeChallenge)
+                    + "&code_challenge_method=S256"
+                    + "&state=" + urlEncode(state)
+                    + "&id_token_add_organizations=true"
+                    + "&codex_cli_simplified_flow=true"
+                    + "&originator=codex_cli_rs";
+        } catch (Exception e) {
+            postError(callback, "Failed to build OpenAI OAuth URL: " + e.getMessage());
+            return;
+        }
+
+        activeSessionId = session;
+        pendingVerifier = codeVerifier;
+        pendingState = state;
+        pendingAuthUrl = authUrl;
+        CODE_EXCHANGING.set(false);
 
         Thread t = new Thread(() -> {
+            ServerSocket server = null;
             try {
-                // Step 1: Request device authorization code
-                JSONObject reqBody = new JSONObject();
-                reqBody.put("client_id", OPENAI_CLIENT_ID);
-                HttpResult ucRes = postJson(OPENAI_DEVICE_USERCODE_URL, reqBody.toString());
-                if (ucRes.code < 200 || ucRes.code >= 300) {
-                    if (AUTH_SESSION.get() != session) return;
-                    postError(callback, "Device auth request failed (HTTP " + ucRes.code + "): " + truncate(ucRes.body, 180));
-                    return;
-                }
-
-                JSONObject ucJson = new JSONObject(ucRes.body);
-                String deviceAuthId = ucJson.optString("device_auth_id", "").trim();
-                String userCode = ucJson.optString("user_code", "").trim();
-                if (userCode.isEmpty()) {
-                    userCode = ucJson.optString("usercode", "").trim();
-                }
-                int intervalSec = parseInterval(ucJson.optString("interval", "5"));
-
-                if (deviceAuthId.isEmpty() || userCode.isEmpty()) {
-                    if (AUTH_SESSION.get() != session) return;
-                    postError(callback, "OpenAI device auth response omitted device_auth_id or user_code.");
-                    return;
+                try {
+                    server = new ServerSocket();
+                    server.setReuseAddress(true);
+                    server.bind(new InetSocketAddress(OPENAI_CALLBACK_PORT));
+                    server.setSoTimeout((int) OAUTH_TIMEOUT_MS);
+                    ACTIVE_SERVER.set(server);
+                    Log.i(TAG, "OAuth loopback listener bound on port " + OPENAI_CALLBACK_PORT);
+                } catch (Throwable bindErr) {
+                    Log.w(TAG, "Could not bind loopback port " + OPENAI_CALLBACK_PORT + " (manual paste fallback active)", bindErr);
+                    if (server != null) {
+                        try {
+                            server.close();
+                        } catch (Throwable ignored) {}
+                        server = null;
+                    }
                 }
 
                 if (AUTH_SESSION.get() != session) return;
 
-                final String finalCode = userCode;
                 MAIN_HANDLER.post(() -> {
                     if (AUTH_SESSION.get() != session) return;
-                    copyToClipboard(appCtx, "OpenAI sign-in code", finalCode);
                     if (callback != null) {
-                        callback.onCodeReady(finalCode, OPENAI_DEVICE_VERIFY_URL);
+                        callback.onAuthStarted(authUrl);
                     }
-                    openUrlInBrowser(context, OPENAI_DEVICE_VERIFY_URL);
+                    openCustomTabOrBrowser(context, authUrl);
                 });
 
-                // Step 2: Poll for approval
-                long deadline = System.currentTimeMillis() + DEVICE_AUTH_TIMEOUT_MS;
-                String authCode = null;
-                String codeVerifier = null;
+                if (server == null) {
+                    return;
+                }
 
-                while (System.currentTimeMillis() < deadline && AUTH_SESSION.get() == session) {
-                    if (!waitForNextPoll(intervalSec * 1000L, session)) {
-                        return;
-                    }
+                final ServerSocket serverRef = server;
+                long deadline = System.currentTimeMillis() + OAUTH_TIMEOUT_MS;
 
-                    JSONObject pollBody = new JSONObject();
-                    pollBody.put("device_auth_id", deviceAuthId);
-                    pollBody.put("user_code", userCode);
-                    HttpResult pollRes;
+                while (System.currentTimeMillis() < deadline && AUTH_SESSION.get() == session && !serverRef.isClosed()) {
+                    Socket client;
                     try {
-                        pollRes = postJson(OPENAI_DEVICE_TOKEN_URL, pollBody.toString());
-                    } catch (IOException ioe) {
-                        Log.w(TAG, "Device auth poll paused in background (will retry): " + ioe.getMessage());
-                        continue;
-                    }
-
-                    if (AUTH_SESSION.get() != session) return;
-
-                    if (pollRes.code >= 200 && pollRes.code < 300) {
-                        JSONObject okJson = new JSONObject(pollRes.body);
-                        authCode = okJson.optString("authorization_code", "").trim();
-                        codeVerifier = okJson.optString("code_verifier", "").trim();
-                        break;
-                    }
-
-                    if (pollRes.code == 403 || pollRes.code == 404 || pollRes.code == 429
-                            || (pollRes.code >= 500 && pollRes.code <= 599)) {
-                        // Still waiting for user approval, rate-limited, or transient server error
-                        continue;
-                    }
-
-                    postError(callback, "Device auth failed (HTTP " + pollRes.code + "): " + truncate(pollRes.body, 180));
-                    return;
-                }
-
-                if (AUTH_SESSION.get() != session) return;
-
-                if (authCode == null || authCode.isEmpty() || codeVerifier == null || codeVerifier.isEmpty()) {
-                    postError(callback, "Sign-in timed out after 15 minutes. Please try again.");
-                    return;
-                }
-
-                // Step 3: Exchange authorization code + verifier for OAuth tokens
-                String formBody = "grant_type=authorization_code"
-                        + "&client_id=" + urlEncode(OPENAI_CLIENT_ID)
-                        + "&code=" + urlEncode(authCode)
-                        + "&code_verifier=" + urlEncode(codeVerifier)
-                        + "&redirect_uri=" + urlEncode(OPENAI_DEVICE_REDIRECT_URI);
-
-                JSONObject tokenJson;
-                try {
-                    tokenJson = postFormJson(OPENAI_TOKEN_URL, formBody);
-                } catch (IOException firstIo) {
-                    Log.w(TAG, "Token exchange transient IO error, retrying once: " + firstIo.getMessage());
-                    if (!waitForNextPoll(1500L, session)) {
+                        client = serverRef.accept();
+                    } catch (SocketTimeoutException ste) {
+                        if (AUTH_SESSION.get() != session || CODE_EXCHANGING.get() || serverRef.isClosed()) return;
+                        clearPendingState();
+                        postError(callback, "Sign-in timed out. Please try again.");
                         return;
+                    } catch (IOException ioe) {
+                        if (AUTH_SESSION.get() != session || CODE_EXCHANGING.get() || serverRef.isClosed()) return;
+                        throw ioe;
                     }
-                    tokenJson = postFormJson(OPENAI_TOKEN_URL, formBody);
+
+                    final Socket acceptedClient = client;
+                    Thread clientThread = new Thread(
+                            () -> handleLoopbackClient(appCtx, serverRef, acceptedClient, session, state, codeVerifier, callback),
+                            "geniusboard-oauth-client");
+                    clientThread.setDaemon(true);
+                    clientThread.start();
                 }
-                String accessToken = tokenJson.optString("access_token", "");
-                String refreshToken = tokenJson.optString("refresh_token", "");
-                String idToken = tokenJson.optString("id_token", "");
-                long expiresIn = tokenJson.optLong("expires_in", 3600L);
-                if (accessToken.isEmpty()) {
-                    postError(callback, "Token response did not include access_token.");
+            } catch (Throwable err) {
+                if (AUTH_SESSION.get() != session || CODE_EXCHANGING.get()) return;
+                Log.e(TAG, "OpenAI OAuth sign-in failed", err);
+                clearPendingState();
+                postError(callback, "OpenAI sign-in failed: " + (err.getMessage() == null ? err.toString() : err.getMessage()));
+            } finally {
+                if (server != null && ACTIVE_SERVER.compareAndSet(server, null)) {
+                    try {
+                        server.close();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }, "geniusboard-oauth");
+        t.start();
+    }
+
+    private static void handleLoopbackClient(
+            Context appCtx,
+            ServerSocket serverRef,
+            Socket client,
+            long session,
+            String expectedState,
+            String codeVerifier,
+            OAuthCallback callback
+    ) {
+        try {
+            if (!isLoopback(client.getInetAddress())) {
+                Log.w(TAG, "Rejected non-loopback connection to OAuth listener");
+                return;
+            }
+            client.setSoTimeout(3000);
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+            String requestLine = reader.readLine();
+            if (requestLine == null || requestLine.trim().isEmpty()) {
+                return;
+            }
+            String header;
+            while ((header = reader.readLine()) != null && !header.isEmpty()) {
+                // drain headers
+            }
+
+            String[] parts = requestLine.split(" ");
+            String target = parts.length >= 2 ? parts[1] : "/";
+            if (!target.startsWith("/auth/callback")) {
+                safeWriteHttpResponse(client.getOutputStream(), 404, "Not Found",
+                        htmlPage("Not found", "Waiting for OpenAI sign-in callback..."));
+                return;
+            }
+
+            Uri callbackUri = Uri.parse("http://localhost" + target);
+            String returnedState = callbackUri.getQueryParameter("state");
+            if (!expectedState.equals(returnedState)) {
+                safeWriteHttpResponse(client.getOutputStream(), 400, "Bad Request",
+                        htmlPage("State mismatch", "Please retry sign-in from Gboard Settings."));
+                return;
+            }
+
+            String err = callbackUri.getQueryParameter("error");
+            if (err != null && !err.isEmpty()) {
+                String errDesc = callbackUri.getQueryParameter("error_description");
+                safeWriteHttpResponse(client.getOutputStream(), 400, "Bad Request",
+                        htmlPage("Sign-in cancelled", "You can return to Gboard Settings."));
+                if (AUTH_SESSION.get() == session) {
+                    closeServer(serverRef);
+                    clearPendingState();
+                    postError(callback, (errDesc != null && !errDesc.isEmpty()) ? errDesc : err);
+                }
+                return;
+            }
+
+            String code = callbackUri.getQueryParameter("code");
+            if (code == null || code.trim().isEmpty()) {
+                safeWriteHttpResponse(client.getOutputStream(), 400, "Bad Request",
+                        htmlPage("Missing code", "OAuth callback omitted authorization code."));
+                return;
+            }
+
+            safeWriteHttpResponse(client.getOutputStream(), 200, "OK",
+                    htmlPage("&#10003; Authorization received",
+                            "Tap &#10005; or Back to return to Gboard Settings and finish sign-in."));
+            if (AUTH_SESSION.get() != session) return;
+            closeServer(serverRef);
+            exchangeCodeResilient(appCtx, session, code.trim(), codeVerifier, callback);
+        } catch (IOException ignored) {
+            // Client disconnected early (e.g. cancelled /favicon.ico or Happy Eyeballs socket) — ignore and keep listening.
+        } finally {
+            try {
+                client.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void closeServer(ServerSocket serverRef) {
+        if (serverRef == null) return;
+        ACTIVE_SERVER.compareAndSet(serverRef, null);
+        try {
+            serverRef.close();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void safeWriteHttpResponse(OutputStream os, int status, String reason, String html) {
+        try {
+            writeHttpResponse(os, status, reason, html);
+        } catch (IOException ignored) {}
+    }
+
+    public static void completeOpenAiFromCallbackUrl(Context context, String rawUrl, OAuthCallback callback) {
+        final long session = activeSessionId;
+        final String verifier = pendingVerifier;
+        final String expectedState = pendingState;
+        if (session == 0L || verifier.isEmpty() || AUTH_SESSION.get() != session) {
+            postError(callback, "Tap Sign in with OpenAI first.");
+            return;
+        }
+        String trimmed = rawUrl == null ? "" : rawUrl.trim();
+        if (trimmed.isEmpty()) {
+            postError(callback, "Copy the redirect URL from the browser first.");
+            return;
+        }
+
+        Uri uri;
+        try {
+            if (!trimmed.contains("://") && trimmed.contains("code=")) {
+                String q = trimmed.startsWith("?") ? trimmed.substring(1) : trimmed;
+                uri = Uri.parse("http://localhost/auth/callback?" + q);
+            } else {
+                uri = Uri.parse(trimmed);
+            }
+        } catch (Throwable t) {
+            postError(callback, "Could not parse callback URL.");
+            return;
+        }
+
+        String err = uri.getQueryParameter("error");
+        if (err != null && !err.isEmpty()) {
+            String desc = uri.getQueryParameter("error_description");
+            clearPendingState();
+            closeActiveServer();
+            postError(callback, (desc != null && !desc.isEmpty()) ? desc : err);
+            return;
+        }
+
+        String returnedState = uri.getQueryParameter("state");
+        if (returnedState != null && !returnedState.isEmpty() && !expectedState.equals(returnedState)) {
+            postError(callback, "Callback URL state does not match this sign-in session. Retry Sign in with OpenAI.");
+            return;
+        }
+
+        String code = uri.getQueryParameter("code");
+        if (code == null || code.trim().isEmpty()) {
+            postError(callback, "No authorization code found in that URL.");
+            return;
+        }
+
+        final String finalCode = code.trim();
+        final Context appCtx = context.getApplicationContext();
+        closeActiveServer();
+        new Thread(() -> exchangeCodeResilient(appCtx, session, finalCode, verifier, callback),
+                "geniusboard-oauth-manual").start();
+    }
+
+    private static void exchangeCodeResilient(
+            Context appCtx,
+            long session,
+            String code,
+            String codeVerifier,
+            OAuthCallback callback
+    ) {
+        if (!CODE_EXCHANGING.compareAndSet(false, true)) {
+            return;
+        }
+        postStatus(callback, "Authorization received — completing sign-in...");
+
+        String formBody;
+        try {
+            formBody = "grant_type=authorization_code"
+                    + "&client_id=" + urlEncode(OPENAI_CLIENT_ID)
+                    + "&code=" + urlEncode(code)
+                    + "&code_verifier=" + urlEncode(codeVerifier)
+                    + "&redirect_uri=" + urlEncode(OPENAI_REDIRECT_URI);
+        } catch (Exception e) {
+            clearPendingState();
+            postError(callback, "Failed to encode token request: " + e.getMessage());
+            return;
+        }
+
+        long deadline = System.currentTimeMillis() + OAUTH_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline && AUTH_SESSION.get() == session) {
+            JSONObject tokenJson;
+            try {
+                tokenJson = postFormJson(OPENAI_TOKEN_URL, formBody);
+            } catch (IOException ioe) {
+                Log.w(TAG, "Token exchange paused in background (will retry): " + ioe.getMessage());
+                if (!waitForRetry(1500L, session)) {
                     return;
                 }
-
-                String accountId = extractAccountIdFromJwt(idToken);
-                if (accountId.isEmpty()) {
-                    accountId = extractAccountIdFromJwt(accessToken);
-                }
-
-                long expiresAt = System.currentTimeMillis() + Math.max(60L, expiresIn) * 1000L;
-                GeniusBoardConfig.saveOpenAiOAuth(appCtx, accessToken, refreshToken, accountId, expiresAt);
-                GeniusBoardConfig.setConnectionMode(appCtx, "direct");
-                GeniusBoardConfig.setProvider(appCtx, "openai");
-                postSuccess(callback, "Signed in with OpenAI (ChatGPT)!");
+                continue;
             } catch (Throwable err) {
                 if (AUTH_SESSION.get() != session) return;
-                Log.e(TAG, "OpenAI device sign-in failed", err);
+                Log.e(TAG, "Token exchange failed", err);
+                clearPendingState();
                 postError(callback, "OpenAI sign-in failed: " + (err.getMessage() == null ? err.toString() : err.getMessage()));
+                return;
             }
-        }, "geniusboard-device-auth");
-        t.start();
+
+            if (AUTH_SESSION.get() != session) return;
+
+            String accessToken = tokenJson.optString("access_token", "");
+            String refreshToken = tokenJson.optString("refresh_token", "");
+            String idToken = tokenJson.optString("id_token", "");
+            long expiresIn = tokenJson.optLong("expires_in", 3600L);
+            if (accessToken.isEmpty()) {
+                clearPendingState();
+                postError(callback, "Token response did not include access_token.");
+                return;
+            }
+
+            String accountId = extractAccountIdFromJwt(idToken);
+            if (accountId.isEmpty()) {
+                accountId = extractAccountIdFromJwt(accessToken);
+            }
+
+            long expiresAt = System.currentTimeMillis() + Math.max(60L, expiresIn) * 1000L;
+            GeniusBoardConfig.saveOpenAiOAuth(appCtx, accessToken, refreshToken, accountId, expiresAt);
+            GeniusBoardConfig.setConnectionMode(appCtx, "direct");
+            GeniusBoardConfig.setProvider(appCtx, "openai");
+            clearPendingState();
+            postSuccess(callback, "Signed in with OpenAI (ChatGPT)!");
+            return;
+        }
+
+        if (AUTH_SESSION.get() == session) {
+            clearPendingState();
+            postError(callback, "Token exchange timed out. Please retry sign-in.");
+        }
     }
 
     public static String ensureValidOpenAiToken(Context context, boolean forceRefresh) {
@@ -279,20 +549,11 @@ public final class GeniusBoardAuth {
         }
     }
 
-    private static int parseInterval(String raw) {
-        try {
-            int v = Integer.parseInt(raw.trim());
-            return Math.max(3, Math.min(v, 15));
-        } catch (Throwable ignored) {
-            return 5;
-        }
-    }
-
-    private static boolean waitForNextPoll(long totalMs, long session) {
-        synchronized (POLL_WAKE_LOCK) {
+    private static boolean waitForRetry(long totalMs, long session) {
+        synchronized (EXCHANGE_WAKE_LOCK) {
             if (AUTH_SESSION.get() != session) return false;
             try {
-                POLL_WAKE_LOCK.wait(Math.max(50L, totalMs));
+                EXCHANGE_WAKE_LOCK.wait(Math.max(50L, totalMs));
             } catch (InterruptedException e) {
                 return false;
             }
@@ -300,36 +561,30 @@ public final class GeniusBoardAuth {
         }
     }
 
-    private static final class HttpResult {
-        final int code;
-        final String body;
-
-        HttpResult(int code, String body) {
-            this.code = code;
-            this.body = body;
-        }
+    private static boolean isLoopback(InetAddress addr) {
+        if (addr == null) return false;
+        if (addr.isLoopbackAddress()) return true;
+        String host = addr.getHostAddress();
+        return "127.0.0.1".equals(host) || "::1".equals(host) || "::ffff:127.0.0.1".equalsIgnoreCase(host);
     }
 
-    private static HttpResult postJson(String urlStr, String jsonBody) throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(10_000);
-            conn.setReadTimeout(15_000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Accept", "application/json");
-            byte[] payload = jsonBody.getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload);
-            }
-            int code = conn.getResponseCode();
-            String resp = readAll(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
-            return new HttpResult(code, resp);
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
+    private static String htmlPage(String title, String message) {
+        return "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                + "<body style='background:#181A1F;color:#F1F3F4;font-family:sans-serif;text-align:center;padding:56px 24px'>"
+                + "<h2 style='margin:0 0 12px'>" + title + "</h2>"
+                + "<p style='color:#A4ABB6;font-size:15px;line-height:1.5'>" + message + "</p>"
+                + "</body></html>";
+    }
+
+    private static void writeHttpResponse(OutputStream os, int status, String reason, String html) throws IOException {
+        byte[] body = html.getBytes(StandardCharsets.UTF_8);
+        String header = "HTTP/1.1 " + status + " " + reason + "\r\n"
+                + "Content-Type: text/html; charset=utf-8\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+        os.write(header.getBytes(StandardCharsets.US_ASCII));
+        os.write(body);
+        os.flush();
     }
 
     private static JSONObject postFormJson(String urlStr, String formBody) throws Exception {
@@ -355,6 +610,18 @@ public final class GeniusBoardAuth {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private static String generateRandomBase64Url(int numBytes) {
+        byte[] bytes = new byte[numBytes];
+        new SecureRandom().nextBytes(bytes);
+        return Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    private static String sha256Base64Url(String input) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(input.getBytes(StandardCharsets.US_ASCII));
+        return Base64.encodeToString(digest, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
     private static String extractAccountIdFromJwt(String jwt) {
@@ -393,11 +660,15 @@ public final class GeniusBoardAuth {
         return s.length() <= max ? s : s.substring(0, max);
     }
 
-    private static void postSuccess(DeviceAuthCallback cb, String msg) {
+    private static void postStatus(OAuthCallback cb, String status) {
+        if (cb != null) MAIN_HANDLER.post(() -> cb.onStatus(status));
+    }
+
+    private static void postSuccess(OAuthCallback cb, String msg) {
         if (cb != null) MAIN_HANDLER.post(() -> cb.onSuccess(msg));
     }
 
-    private static void postError(DeviceAuthCallback cb, String err) {
+    private static void postError(OAuthCallback cb, String err) {
         if (cb != null) MAIN_HANDLER.post(() -> cb.onError(err));
     }
 }

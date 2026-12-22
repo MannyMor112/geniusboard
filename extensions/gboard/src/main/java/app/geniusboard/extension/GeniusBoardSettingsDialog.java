@@ -105,7 +105,7 @@ public final class GeniusBoardSettingsDialog {
         final String[] selectedAcMode = {GeniusBoardConfig.getAutocorrectMode(appCtx)};
         final String[] selectedConnMode = {GeniusBoardConfig.getConnectionMode(appCtx)};
         final boolean[] advancedOpen = {false};
-        final String[] pendingDeviceCode = {""};
+        final String[] pendingAuthUrl = {""};
 
         // --- Card 1: Toggles ---
         LinearLayout togglesCard = makeCard(context, bgCard, strokeColor);
@@ -161,46 +161,48 @@ public final class GeniusBoardSettingsDialog {
         authBtnRow.addView(signOutPill, soLp);
         accountCard.addView(authBtnRow);
 
-        // Device Code Box (hidden until OpenAI device auth starts)
-        LinearLayout deviceBox = new LinearLayout(context);
-        deviceBox.setOrientation(LinearLayout.VERTICAL);
-        deviceBox.setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12));
-        deviceBox.setBackground(roundRect(isDark ? Color.parseColor("#13233E") : Color.parseColor("#E8F0FE"),
+        // OAuth Sign-In Box (hidden until OpenAI browser sign-in starts)
+        LinearLayout oauthBox = new LinearLayout(context);
+        oauthBox.setOrientation(LinearLayout.VERTICAL);
+        oauthBox.setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12));
+        oauthBox.setBackground(roundRect(isDark ? Color.parseColor("#13233E") : Color.parseColor("#E8F0FE"),
                 dp(context, 12), accent, dp(context, 1)));
-        LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dbLp.topMargin = dp(context, 10);
-        deviceBox.setVisibility(View.GONE);
+        obLp.topMargin = dp(context, 10);
+        oauthBox.setVisibility(View.GONE);
 
-        TextView deviceHint = makeText(context,
-                "Code copied! Paste it at auth.openai.com/codex/device (if prompted, enable device code login once in ChatGPT Security Settings).",
+        TextView oauthHint = makeText(context,
+                "Sign in with ChatGPT in the browser — it finishes automatically when you return. If the browser shows a localhost error, copy the page URL and tap Paste & Finish:",
                 12f, textPrimary, false);
-        deviceHint.setGravity(Gravity.CENTER);
-        deviceBox.addView(deviceHint);
+        oauthBox.addView(oauthHint);
 
-        TextView deviceCodeView = makeText(context, "", 24f, isDark ? Color.parseColor("#93C5FD") : Color.parseColor("#1D4ED8"), true);
-        deviceCodeView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        deviceCodeView.setGravity(Gravity.CENTER);
-        deviceCodeView.setPadding(0, dp(context, 6), 0, dp(context, 8));
-        deviceBox.addView(deviceCodeView);
+        EditText callbackUrlInput = makeInput(context, "",
+                "Optional: http://localhost:1455/auth/callback?...", false,
+                bgInput, strokeColor, textPrimary, textSecondary);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 40));
+        cbLp.topMargin = dp(context, 8);
+        cbLp.bottomMargin = dp(context, 8);
+        oauthBox.addView(callbackUrlInput, cbLp);
 
-        LinearLayout deviceBtnRow = new LinearLayout(context);
-        deviceBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout oauthBtnRow = new LinearLayout(context);
+        oauthBtnRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView copyOpenPill = makePill(context, "Copy & Open", 13f);
-        copyOpenPill.setBackground(roundRect(accent, dp(context, 10), 0, 0));
-        copyOpenPill.setTextColor(accentText);
-        LinearLayout.LayoutParams coLp = new LinearLayout.LayoutParams(0, dp(context, 38), 1f);
-        coLp.rightMargin = dp(context, 8);
-        deviceBtnRow.addView(copyOpenPill, coLp);
+        TextView openBrowserPill = makePill(context, "Open Browser", 13f);
+        openBrowserPill.setBackground(roundRect(accent, dp(context, 10), 0, 0));
+        openBrowserPill.setTextColor(accentText);
+        LinearLayout.LayoutParams obpLp = new LinearLayout.LayoutParams(0, dp(context, 38), 1f);
+        obpLp.rightMargin = dp(context, 8);
+        oauthBtnRow.addView(openBrowserPill, obpLp);
 
-        TextView checkPollPill = makePill(context, "Check Status", 13f);
-        checkPollPill.setBackground(roundRect(bgPillOff, dp(context, 10), strokeColor, dp(context, 1)));
-        checkPollPill.setTextColor(textPrimary);
-        deviceBtnRow.addView(checkPollPill, new LinearLayout.LayoutParams(0, dp(context, 38), 1f));
+        TextView pasteFinishPill = makePill(context, "Paste & Finish", 13f);
+        pasteFinishPill.setBackground(roundRect(bgPillOff, dp(context, 10), strokeColor, dp(context, 1)));
+        pasteFinishPill.setTextColor(textPrimary);
+        oauthBtnRow.addView(pasteFinishPill, new LinearLayout.LayoutParams(0, dp(context, 38), 1f));
 
-        deviceBox.addView(deviceBtnRow);
-        accountCard.addView(deviceBox, dbLp);
+        oauthBox.addView(oauthBtnRow);
+        accountCard.addView(oauthBox, obLp);
 
         // API key input (shown directly for Gemini/Claude, moved/copied for OpenAI under Advanced or kept accessible)
         LinearLayout keyWrap = new LinearLayout(context);
@@ -369,7 +371,7 @@ public final class GeniusBoardSettingsDialog {
                     authLine.setText("✓ Signed in with OpenAI (ChatGPT)");
                     authLine.setTextColor(okColor);
                 } else {
-                    authLine.setText("Not signed in — tap below for device code login");
+                    authLine.setText("Not signed in — tap below to sign in with ChatGPT");
                     authLine.setTextColor(errColor);
                 }
                 signInPill.setText(oauth ? "Re-sign in (OpenAI)" : "Sign in with OpenAI");
@@ -382,7 +384,7 @@ public final class GeniusBoardSettingsDialog {
                 authLine.setTextColor(!key.isEmpty() ? okColor : errColor);
                 signInPill.setText("Get Gemini API Key");
                 signOutPill.setVisibility(View.GONE);
-                deviceBox.setVisibility(View.GONE);
+                oauthBox.setVisibility(View.GONE);
                 keyLabel.setText("Gemini API Key (AIza...)");
                 keyWrap.setVisibility(View.VISIBLE);
             } else {
@@ -392,7 +394,7 @@ public final class GeniusBoardSettingsDialog {
                 authLine.setTextColor(!key.isEmpty() ? okColor : errColor);
                 signInPill.setText("Get Claude API Key");
                 signOutPill.setVisibility(View.GONE);
-                deviceBox.setVisibility(View.GONE);
+                oauthBox.setVisibility(View.GONE);
                 keyLabel.setText("Anthropic API Key (sk-ant-...)");
                 keyWrap.setVisibility(View.VISIBLE);
             }
@@ -501,45 +503,65 @@ public final class GeniusBoardSettingsDialog {
             advToggle.setText(advancedOpen[0] ? "Advanced Settings ▾" : "Advanced Settings ▸");
         });
 
+        final GeniusBoardAuth.OAuthCallback oauthCallback = new GeniusBoardAuth.OAuthCallback() {
+            @Override
+            public void onAuthStarted(String authUrl) {
+                pendingAuthUrl[0] = authUrl;
+                oauthBox.setVisibility(View.VISIBLE);
+                authLine.setText("Waiting for ChatGPT sign-in in browser...");
+                authLine.setTextColor(warnColor);
+                testResult.setText("Sign in via browser, then return here to finish.");
+                testResult.setTextColor(textSecondary);
+            }
+
+            @Override
+            public void onStatus(String status) {
+                authLine.setText(status);
+                authLine.setTextColor(warnColor);
+                testResult.setText(status);
+                testResult.setTextColor(warnColor);
+            }
+
+            @Override
+            public void onSuccess(String message) {
+                pendingAuthUrl[0] = "";
+                callbackUrlInput.setText("");
+                oauthBox.setVisibility(View.GONE);
+                selectedConnMode[0] = "direct";
+                refreshConnPills.run();
+                refreshAuthSection.run();
+                testResult.setText(message);
+                testResult.setTextColor(okColor);
+                if (onSaved != null) onSaved.run();
+            }
+
+            @Override
+            public void onError(String error) {
+                if (error != null && (error.contains("Copy the redirect URL")
+                        || error.contains("No authorization code")
+                        || error.contains("Could not parse"))) {
+                    authLine.setText(error);
+                    authLine.setTextColor(warnColor);
+                    testResult.setText(error);
+                    testResult.setTextColor(warnColor);
+                    return;
+                }
+                pendingAuthUrl[0] = "";
+                oauthBox.setVisibility(View.GONE);
+                refreshAuthSection.run();
+                testResult.setText(error);
+                testResult.setTextColor(errColor);
+            }
+        };
+
         signInPill.setOnClickListener(v -> {
             String prov = selectedProvider[0];
             if ("openai".equals(prov)) {
-                authLine.setText("Requesting OpenAI device code...");
+                authLine.setText("Opening ChatGPT sign-in...");
                 authLine.setTextColor(warnColor);
-                testResult.setText("Starting OpenAI device code sign-in...");
-                GeniusBoardAuth.startOpenAiDeviceSignIn(context, new GeniusBoardAuth.DeviceAuthCallback() {
-                    @Override
-                    public void onCodeReady(String userCode, String verifyUrl) {
-                        pendingDeviceCode[0] = userCode;
-                        deviceCodeView.setText(userCode);
-                        deviceBox.setVisibility(View.VISIBLE);
-                        authLine.setText("Waiting for approval in browser...");
-                        authLine.setTextColor(warnColor);
-                        testResult.setText("Code " + userCode + " copied! Paste it in the browser page that just opened.");
-                        testResult.setTextColor(textSecondary);
-                    }
-
-                    @Override
-                    public void onSuccess(String message) {
-                        pendingDeviceCode[0] = "";
-                        deviceBox.setVisibility(View.GONE);
-                        selectedConnMode[0] = "direct";
-                        refreshConnPills.run();
-                        refreshAuthSection.run();
-                        testResult.setText(message);
-                        testResult.setTextColor(okColor);
-                        if (onSaved != null) onSaved.run();
-                    }
-
-                    @Override
-                    public void onError(String error) {
-                        pendingDeviceCode[0] = "";
-                        deviceBox.setVisibility(View.GONE);
-                        refreshAuthSection.run();
-                        testResult.setText(error);
-                        testResult.setTextColor(errColor);
-                    }
-                });
+                testResult.setText("Starting OpenAI browser sign-in...");
+                testResult.setTextColor(textSecondary);
+                GeniusBoardAuth.startOpenAiSignIn(context, oauthCallback);
             } else if ("gemini".equals(prov)) {
                 GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.GEMINI_KEY_URL);
                 testResult.setText("Opened Google AI Studio — copy your key and paste it above.");
@@ -549,30 +571,35 @@ public final class GeniusBoardSettingsDialog {
             }
         });
 
-        copyOpenPill.setOnClickListener(v -> {
-            if (!pendingDeviceCode[0].isEmpty()) {
-                GeniusBoardAuth.copyToClipboard(appCtx, "OpenAI sign-in code", pendingDeviceCode[0]);
+        openBrowserPill.setOnClickListener(v -> {
+            if (!pendingAuthUrl[0].isEmpty()) {
+                GeniusBoardAuth.openCustomTabOrBrowser(context, pendingAuthUrl[0]);
             }
-            GeniusBoardAuth.openUrlInBrowser(context, GeniusBoardAuth.OPENAI_DEVICE_VERIFY_URL);
         });
 
-        checkPollPill.setOnClickListener(v -> {
-            authLine.setText("Checking approval status...");
-            authLine.setTextColor(warnColor);
-            GeniusBoardAuth.nudgeDevicePoll();
+        pasteFinishPill.setOnClickListener(v -> {
+            String raw = callbackUrlInput.getText().toString().trim();
+            if (raw.isEmpty()) {
+                raw = GeniusBoardAuth.readClipboardText(appCtx);
+                if (!raw.isEmpty()) {
+                    callbackUrlInput.setText(raw);
+                }
+            }
+            GeniusBoardAuth.completeOpenAiFromCallbackUrl(context, raw, oauthCallback);
         });
 
         shell.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
-            if (hasFocus && !pendingDeviceCode[0].isEmpty()) {
-                GeniusBoardAuth.nudgeDevicePoll();
+            if (hasFocus && !pendingAuthUrl[0].isEmpty()) {
+                GeniusBoardAuth.nudgePendingAuth();
             }
         });
 
         signOutPill.setOnClickListener(v -> {
             GeniusBoardAuth.cancelPendingSignIn();
             GeniusBoardConfig.clearOpenAiAuth(appCtx);
-            pendingDeviceCode[0] = "";
-            deviceBox.setVisibility(View.GONE);
+            pendingAuthUrl[0] = "";
+            callbackUrlInput.setText("");
+            oauthBox.setVisibility(View.GONE);
             refreshAuthSection.run();
             testResult.setText("Signed out of OpenAI.");
             if (onSaved != null) onSaved.run();
@@ -594,7 +621,7 @@ public final class GeniusBoardSettingsDialog {
         });
 
         cancelBtn.setOnClickListener(v -> {
-            if (pendingDeviceCode[0].isEmpty()) {
+            if (pendingAuthUrl[0].isEmpty()) {
                 GeniusBoardAuth.cancelPendingSignIn();
             }
             dialog.dismiss();

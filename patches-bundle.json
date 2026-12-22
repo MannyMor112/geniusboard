@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-22T16:50:00",
-  "description": "Switch OpenAI sign-in to reliable Device Code auth, add native Gboard Settings row + clean high-contrast Material You settings sheet, and add toggleable ✦ indicator on AI suggestions.",
-  "download_url": "https://github.com/MannyMor112/geniusboard/releases/download/v1.0.6/patches-1.0.6.mpp",
+  "created_at": "2026-12-22T20:15:00",
+  "description": "Switch OpenAI sign-in back to browser OAuth PKCE using Chrome Custom Tabs, dual-stack localhost listener, background-resilient token exchange, and Paste & Finish URL fallback.",
+  "download_url": "https://github.com/MannyMor112/geniusboard/releases/download/v1.0.7/patches-1.0.7.mpp",
   "signature_download_url": "",
-  "version": "1.0.6"
+  "version": "1.0.7"
 }

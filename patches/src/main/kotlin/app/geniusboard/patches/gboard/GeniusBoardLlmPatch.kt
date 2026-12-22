@@ -19,7 +19,7 @@ private const val HOOK_CLASS = "Lapp/geniusboard/extension/GeniusBoardHook;"
 @Suppress("unused")
 val geniusBoardLlmPatch = patch(
     name = "GeniusBoard LLM",
-    description = "Injects LLM autocomplete and autocorrect (OpenAI device-code sign-in, direct Gemini/Claude API keys, or optional Termux backend) into Gboard's native suggestion bar with a native settings row.",
+    description = "Injects LLM autocomplete and autocorrect (OpenAI browser OAuth sign-in, direct Gemini/Claude API keys, or optional Termux backend) into Gboard's native suggestion bar with a native settings row.",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
