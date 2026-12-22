@@ -23,15 +23,15 @@ const DEFAULT_MODELS = {
 };
 
 const SUGGESTED_MODELS = {
-  openai: ["gpt-6-luna", "gpt-5.6-luna", "gpt-6-sol"],
+  openai: ["gpt-6-luna", "gpt-5.6-luna", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-6.2-sol"],
   claude: ["claude-haiku-4-5", "claude-sonnet-4-6"],
   gemini: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
 };
 
-const SYSTEM_INSTRUCTIONS = `Mobile keyboard autocomplete+autocorrect. Return ONLY compact JSON (no fences):
-{"autocorrect":null,"completions":["w1","w2","w3"]}
-- completions: 3 short next words/phrases (1-2 words). If ending mid-word, return full completed words replacing the partial word.
-- autocorrect: null, OR {"original":"<misspelled word>","replacement":"<fixed>"} only for clear typos. Match user language.`;
+const SYSTEM_INSTRUCTIONS = `Mobile keyboard autocomplete and autocorrect. Output ONLY 3 short suggestions separated by | (1-2 words each). If text ends mid-word, output complete words replacing the partial word. If the last completed word has a clear typo, put FIX:wrong>right on line 1 and suggestions on line 2. No markdown or explanation.
+Example 1: "going to the stor" -> store|stores|storage
+Example 2: "I am goign " -> FIX:goign>going
+to|home|now`;
 
 let activeSuggestController = null;
 
@@ -177,6 +177,66 @@ function normalizeResult(parsed, maxCompletions = 3) {
   return { autocorrect, completions };
 }
 
+function stripQuotes(s) {
+  let out = s.trim();
+  while (
+    out.length >= 2 &&
+    ((out.startsWith('"') && out.endsWith('"')) || (out.startsWith("'") && out.endsWith("'")))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function parseModelOutput(raw, maxCompletions = 3) {
+  if (!raw || typeof raw !== "string") {
+    return { autocorrect: null, completions: [] };
+  }
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json|text)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  // JSON fallback
+  if (cleaned.startsWith("{") || (cleaned.includes("{") && cleaned.includes('"completions"'))) {
+    const parsed = extractJsonObject(cleaned);
+    if (parsed) return normalizeResult(parsed, maxCompletions);
+  }
+
+  // Compact pipe format: optional line 1 "FIX:wrong>right", then pipe-separated completions
+  const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let autocorrect = null;
+  let suggestionsPart = "";
+  if (lines.length > 0) {
+    const first = lines[0];
+    if (first.startsWith("FIX:")) {
+      const spec = first.slice(4).trim();
+      const arrow = spec.indexOf(">");
+      if (arrow > 0 && arrow < spec.length - 1) {
+        const orig = stripQuotes(spec.slice(0, arrow));
+        const repl = stripQuotes(spec.slice(arrow + 1));
+        if (orig && repl && orig !== repl) {
+          autocorrect = { original: orig, replacement: repl };
+        }
+      }
+      suggestionsPart = lines[1] || "";
+    } else {
+      suggestionsPart = first;
+    }
+  }
+
+  const completions = [];
+  for (const tok of suggestionsPart.split("|")) {
+    const item = stripQuotes(tok);
+    if (item && !completions.includes(item)) {
+      completions.push(item);
+    }
+    if (completions.length >= maxCompletions) break;
+  }
+  return { autocorrect, completions };
+}
+
 async function callOpenAI(userPrompt, model, signal) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (apiKey) {
@@ -191,7 +251,8 @@ async function callOpenAI(userPrompt, model, signal) {
         instructions: SYSTEM_INSTRUCTIONS,
         input: userPrompt,
         reasoning: { effort: "none" },
-        max_output_tokens: 96,
+        service_tier: "priority",
+        max_output_tokens: 40,
         store: false,
       }),
       signal,
@@ -231,6 +292,7 @@ async function callOpenAI(userPrompt, model, signal) {
       instructions: SYSTEM_INSTRUCTIONS,
       input: [{ role: "user", content: userPrompt }],
       reasoning: { effort: "none" },
+      service_tier: "priority",
       store: false,
       stream: true,
     }),
@@ -369,9 +431,8 @@ async function callGemini(userPrompt, model, signal) {
       systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTIONS }] },
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig: {
-        temperature: 0.2,
-        maxOutputTokens: 96,
-        responseMimeType: "application/json",
+        temperature: 0.1,
+        maxOutputTokens: 40,
       },
     }),
     signal,
@@ -443,8 +504,7 @@ async function handleSuggest(body) {
     clearTimeout(timer);
   }
 
-  const parsed = extractJsonObject(rawText);
-  const normalized = normalizeResult(parsed, maxCompletions);
+  const normalized = parseModelOutput(rawText, maxCompletions);
   cacheSet(cacheKey, normalized);
 
   return {

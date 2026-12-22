@@ -2,7 +2,6 @@ package app.geniusboard.patches.gboard
 
 import app.geniusboard.patches.gboard.Constants.COMPATIBILITY_GBOARD
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.PatchException
@@ -19,7 +18,7 @@ private const val HOOK_CLASS = "Lapp/geniusboard/extension/GeniusBoardHook;"
 @Suppress("unused")
 val geniusBoardLlmPatch = patch(
     name = "GeniusBoard LLM",
-    description = "Injects local LLM autocomplete and autocorrect (OpenAI, Gemini, Claude) directly into Gboard's native suggestion bar with no extra banner.",
+    description = "Injects LLM autocomplete and autocorrect (built-in OpenAI OAuth sign-in, direct Gemini/Claude API keys, or optional Termux backend) into Gboard's native suggestion bar.",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
@@ -183,7 +182,7 @@ val geniusBoardLlmPatch = patch(
                 throw PatchException("Candidate select registers out of 4-bit range: cand=v$candReg, scratch=v$scratchReg")
             }
 
-            addInstructionsWithLabels(
+            addInstructions(
                 igetIdx + 1,
                 """
                     invoke-static { v$candReg }, $HOOK_CLASS->onCandidateSelected(Ljava/lang/Object;)Z

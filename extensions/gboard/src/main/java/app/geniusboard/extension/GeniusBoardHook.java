@@ -289,7 +289,7 @@ public final class GeniusBoardHook {
         final String snapshotBefore = textBefore;
         final String snapshotAfter = textAfter;
         final boolean endedWithBoundary = endsWithWordBoundary(snapshotBefore);
-        int delay = endedWithBoundary ? 60 : GeniusBoardConfig.getDebounceMs(service);
+        int delay = endedWithBoundary ? 40 : GeniusBoardConfig.getDebounceMs(service);
 
         pendingDebounce = () -> dispatchSuggest(service, seq, snapshotBefore, snapshotAfter, endedWithBoundary);
         MAIN_HANDLER.postDelayed(pendingDebounce, delay);
@@ -363,16 +363,13 @@ public final class GeniusBoardHook {
         lastQueriedText = textBefore;
 
         final Context appCtx = service.getApplicationContext();
-        final String baseUrl = GeniusBoardConfig.getBackendUrl(appCtx);
-        final String provider = GeniusBoardConfig.getProvider(appCtx);
-        final String model = GeniusBoardConfig.getModel(appCtx);
         final String acMode = GeniusBoardConfig.getAutocorrectMode(appCtx);
         final String currentWord = extractTrailingWord(textBefore);
 
         EXECUTOR.execute(() -> {
             if (REQUEST_SEQ.get() != seq) return;
             GeniusBoardClient.SuggestResult res = GeniusBoardClient.suggest(
-                    baseUrl, provider, model, textBefore, textAfter, currentWord, "both");
+                    appCtx, textBefore, textAfter, currentWord, "both");
             if (REQUEST_SEQ.get() != seq) return;
 
             Log.i(TAG, "suggest ok=" + res.ok + " ms=" + res.latencyMs

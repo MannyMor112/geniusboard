@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-22T14:40:00",
-  "description": "Remove all custom banners and inject GeniusBoard LLM completions and autocorrect directly into Gboard's native 3-slot suggestion bar.",
-  "download_url": "https://github.com/MannyMor112/geniusboard/releases/download/v1.0.4/patches-1.0.4.mpp",
+  "created_at": "2026-12-22T16:15:00",
+  "description": "Add built-in in-app OpenAI OAuth sign-in, direct Gemini/Claude API key setup, model presets (including Terra & Luna), compact pipe prompts, priority service tier, and on-device caching.",
+  "download_url": "https://github.com/MannyMor112/geniusboard/releases/download/v1.0.5/patches-1.0.5.mpp",
   "signature_download_url": "",
-  "version": "1.0.4"
+  "version": "1.0.5"
 }

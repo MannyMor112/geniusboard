@@ -2,18 +2,21 @@
 
 # GeniusBoard
 
-Morphe patches for **Gboard** that add a local LLM autocomplete & autocorrect strip backed by fast models (**GPT-6 Luna**, **Gemini 2.5 Flash-Lite**, **Claude Haiku**) using your existing agent/CLI logins (`codex`, `claude`, `gemini`) in Termux/Linux.
+Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect directly into Gboard's native 3-slot suggestion bar — with **built-in in-app sign-in (no Termux required!)** and an optional local Termux backend.
 
 ## Features
 
-- **LLM Autocomplete & Autocorrect Strip:** Injects a theme-aware suggestion bar above Gboard with up to 3 LLM completions, post-space/sentence-level autocorrect (auto-apply with 1-tap `Undo` chip, or suggest-only), and automatic exclusion of password/PIN/URL/email fields.
-- **Multi-Provider Agent Login Backend (`backend/`):** Zero-dependency Node.js daemon (`127.0.0.1:8765`) that connects to:
-  - **OpenAI** via Codex OAuth (`~/.codex/auth.json` — `codex login`) or `OPENAI_API_KEY`, defaulting to `gpt-6-luna` (`reasoning.effort: "none"`).
-  - **Claude** via Claude CLI login (`claude login`) or `ANTHROPIC_API_KEY`, defaulting to `claude-haiku-4-5`.
-  - **Gemini** via Gemini OAuth (`~/.gemini/oauth_creds.json`) or `GEMINI_API_KEY` / `GOOGLE_API_KEY`, defaulting to `gemini-2.5-flash-lite`.
-- **In-App Settings:** Tap the `✦` pill on the keyboard strip (or the `✦ GeniusBoard LLM` button in Gboard Settings) to switch provider, model, backend URL, autocorrect mode, and test connectivity live.
-- **Side-by-Side Install (No Root Required):** Includes the **Install side-by-side (GeniusBoard)** patch (`com.google.android.inputmethod.latin.genius`) and bypasses Gboard's internal APK certificate check so it installs cleanly alongside stock Gboard.
-- **Standard Morphe Updates:** Built from `MorpheApp/morphe-patches-template` with fingerprint-based hooks and `.mpp` releases.
+- **Native 3-Slot Suggestion Bar (Zero Extra Banners):** Populates Gboard's existing `LatinFixedCountCandidatesHolderView` directly and intercepts taps inside Gboard's candidate-select handler. Stock suggestions stay visible while the LLM responds.
+- **Built-in Standalone Sign-In (`direct` mode, default):** Talks directly to provider HTTPS endpoints from inside Gboard so it never gets "unplugged" when Termux restarts:
+  - **OpenAI (ChatGPT OAuth PKCE):** Tap **Sign in with OpenAI** in Gboard Settings → `✦ GeniusBoard LLM` to sign in via your browser (with automatic token refresh). Or paste an `OPENAI_API_KEY`.
+  - **Gemini:** Tap **Sign in / Get Gemini Key** to grab a key from Google AI Studio and paste it in (default `gemini-2.5-flash-lite`).
+  - **Claude:** Tap **Sign in / Get Claude Key** to grab a key from Anthropic Console and paste it in (default `claude-haiku-4-5`).
+- **Model Presets & Fast Latency:**
+  - Preset picker includes `gpt-6-luna`, `gpt-5.6-luna`, `gpt-6.1-terra`, `gpt-5.6-terra`, `gpt-6.2-sol`, `gemini-2.5-flash-lite`, `gemini-2.5-flash`, `claude-haiku-4-5`, `claude-sonnet-4-6` (custom model IDs also supported).
+  - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, early SSE stream exit, in-flight request cancellation, and a 128-entry on-device LRU cache.
+- **Side-by-Side Install (No Root Required):** Includes **Install side-by-side (GeniusBoard)** (`com.google.android.inputmethod.latin.genius`) and bypasses Gboard's internal APK certificate check.
+- **Optional Local Backend (`local` mode / fallback):** If you prefer Termux CLI logins (`codex`, `claude`, `gemini`), switch Connection Mode to `local` or leave `direct` unsigned-in to fall back to `http://127.0.0.1:8765`.
+- **Standard Morphe Updates:** Built from `MorpheApp/morphe-patches-template` with dynamic fingerprint resolution and `.mpp` releases.
 
 ## Getting Updates in Morphe Manager
 
@@ -21,9 +24,9 @@ Morphe patches for **Gboard** that add a local LLM autocomplete & autocorrect st
 2. Add this repository URL:
    `https://github.com/MannyMor112/geniusboard`
 3. Select **Gboard**, keep **GeniusBoard LLM** and **Install side-by-side (GeniusBoard)** enabled, and patch.
-4. Whenever a new GeniusBoard patch release or Gboard update is available, Morphe Manager updates it just like any other patched app.
+4. Open GeniusBoard settings (`✦ GeniusBoard LLM` button in Gboard Settings), tap **Sign in with OpenAI** (or paste a Gemini/Claude API key), pick your model preset, and tap **Test Live Suggestions**.
 
-## Running the Local Backend (Termux / Linux)
+## Optional Local Backend (Termux / Linux)
 
 ```bash
 # Log in to your preferred provider(s) like an agent:
