@@ -14,10 +14,11 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
@@ -27,15 +28,15 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class GeniusBoardHook {
     private static final String TAG = "GeniusBoard";
+    private static final int STRIP_TAG = 0x5A474201;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
     private static final AtomicLong REQUEST_SEQ = new AtomicLong(0);
 
     private static WeakReference<InputMethodService> serviceRef = new WeakReference<>(null);
     private static WeakReference<GeniusBoardStripView> stripRef = new WeakReference<>(null);
-    private static WeakReference<ViewGroup> rootViewRef = new WeakReference<>(null);
-    private static final int STRIP_TAG = 0x5A474201;
+    private static WeakReference<View> candidatesHolderRef = new WeakReference<>(null);
 
     private static Runnable pendingDebounce;
     private static boolean sensitiveField = false;
@@ -52,22 +53,38 @@ public final class GeniusBoardHook {
         Log.i(TAG, "GeniusBoard hook initialized on " + service.getPackageName());
     }
 
-    public static View wrapInputView(View originalView) {
-        if (originalView == null) return null;
-        InputMethodService service = serviceRef.get();
-        Context ctx = (service != null) ? service : originalView.getContext();
-        if (ctx == null || !(originalView instanceof ViewGroup)) return originalView;
-
-        try {
-            ViewGroup root = (ViewGroup) originalView;
-            rootViewRef = new WeakReference<>(root);
-
-            View existing = root.findViewWithTag(STRIP_TAG);
-            if (existing instanceof GeniusBoardStripView) {
-                stripRef = new WeakReference<>((GeniusBoardStripView) existing);
-                return originalView;
+    /**
+     * Called from LatinFixedCountCandidatesHolderView.<init>(Context, AttributeSet).
+     * Mounts GeniusBoardStripView directly inside Gboard's regular autocomplete bar slot.
+     */
+    public static void onCandidatesHolderCreated(View holder) {
+        if (holder == null) return;
+        holder.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                MAIN_HANDLER.post(() -> attachStripToCandidatesHolder(v));
             }
 
+            @Override
+            public void onViewDetachedFromWindow(View v) {}
+        });
+    }
+
+    private static void attachStripToCandidatesHolder(View holder) {
+        try {
+            if (holder == null) return;
+            ViewParent vp = holder.getParent();
+            if (!(vp instanceof ViewGroup)) return;
+            ViewGroup parent = (ViewGroup) vp;
+
+            View existing = parent.findViewWithTag(STRIP_TAG);
+            if (existing instanceof GeniusBoardStripView) {
+                stripRef = new WeakReference<>((GeniusBoardStripView) existing);
+                candidatesHolderRef = new WeakReference<>(holder);
+                return;
+            }
+
+            Context ctx = holder.getContext();
             GeniusBoardStripView strip = new GeniusBoardStripView(ctx, new GeniusBoardStripView.Listener() {
                 @Override
                 public void onCompletionClicked(String completion) {
@@ -90,106 +107,35 @@ public final class GeniusBoardHook {
                 }
             });
             strip.setTag(STRIP_TAG);
-            strip.setElevation(dp(ctx, 12));
             strip.setClickable(true);
-            stripRef = new WeakReference<>(strip);
-
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 42));
-            lp.gravity = Gravity.TOP;
-            root.addView(strip, lp);
             strip.setVisibility(View.GONE);
 
-            root.getViewTreeObserver().addOnGlobalLayoutListener(() -> repositionStrip(root, strip));
-            Log.i(TAG, "GeniusBoard strip mounted inside " + root.getClass().getSimpleName());
-            return originalView;
+            if (parent instanceof FrameLayout || parent instanceof RelativeLayout) {
+                ViewGroup.LayoutParams lp = (parent instanceof FrameLayout)
+                        ? new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        : new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                parent.addView(strip, lp);
+            } else {
+                // Wrap the candidate holder in-place inside a FrameLayout so our strip sits in the exact same slot
+                int idx = parent.indexOfChild(holder);
+                if (idx < 0) return;
+                ViewGroup.LayoutParams origLp = holder.getLayoutParams();
+                parent.removeViewAt(idx);
+
+                FrameLayout wrapper = new FrameLayout(ctx);
+                wrapper.addView(holder, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                wrapper.addView(strip, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                parent.addView(wrapper, idx, origLp);
+            }
+
+            stripRef = new WeakReference<>(strip);
+            candidatesHolderRef = new WeakReference<>(holder);
+            Log.i(TAG, "GeniusBoard strip embedded inside regular suggestion bar (" + parent.getClass().getSimpleName() + ")");
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to mount GeniusBoard strip", t);
-            return originalView;
+            Log.e(TAG, "Failed to embed GeniusBoard strip in suggestion bar", t);
         }
-    }
-
-    private static void repositionStrip(ViewGroup root, GeniusBoardStripView strip) {
-        try {
-            View anchor = findAnchorView(root);
-            if (anchor == null || anchor.getHeight() <= 0 || !anchor.isShown()) {
-                return;
-            }
-            int[] rootLoc = new int[2];
-            int[] anchorLoc = new int[2];
-            root.getLocationInWindow(rootLoc);
-            anchor.getLocationInWindow(anchorLoc);
-            int relY = anchorLoc[1] - rootLoc[1];
-            if (relY < 0) return;
-
-            int desiredHeight = Math.max(dp(root.getContext(), 38), anchor.getHeight());
-            ViewGroup.LayoutParams lp = strip.getLayoutParams();
-            if (lp != null && lp.height != desiredHeight) {
-                lp.height = desiredHeight;
-                strip.setLayoutParams(lp);
-            }
-            if (Math.abs(strip.getY() - relY) > 1f) {
-                strip.setY(relY);
-            }
-            strip.bringToFront();
-        } catch (Throwable ignored) {}
-    }
-
-    private static View findAnchorView(ViewGroup group) {
-        // First pass: prefer Gboard's own candidate/suggestion strip so we overlay it directly
-        View candidateStrip = findByClassName(group, "CandidatesHolderView");
-        if (candidateStrip != null && candidateStrip.isShown() && candidateStrip.getHeight() > 0) {
-            return candidateStrip;
-        }
-        // Second pass: fall back to the topmost visible KeyboardViewHolder (header bar)
-        return findTopmostKeyboardHolder(group);
-    }
-
-    private static View findByClassName(ViewGroup group, String namePart) {
-        int count = group.getChildCount();
-        for (int i = 0; i < count; i++) {
-            View child = group.getChildAt(i);
-            if (child.getTag() != null && child.getTag().equals(STRIP_TAG)) continue;
-            if (child.getClass().getName().contains(namePart) && child.isShown() && child.getHeight() > 0) {
-                return child;
-            }
-            if (child instanceof ViewGroup) {
-                View found = findByClassName((ViewGroup) child, namePart);
-                if (found != null) return found;
-            }
-        }
-        return null;
-    }
-
-    private static View findTopmostKeyboardHolder(ViewGroup group) {
-        View best = null;
-        int bestY = Integer.MAX_VALUE;
-        int count = group.getChildCount();
-        for (int i = 0; i < count; i++) {
-            View child = group.getChildAt(i);
-            if (child.getTag() != null && child.getTag().equals(STRIP_TAG)) continue;
-            if (child.getClass().getName().contains("KeyboardViewHolder")
-                    && child.isShown() && child.getHeight() > 0 && child.getHeight() <= dp(group.getContext(), 90)) {
-                int[] loc = new int[2];
-                child.getLocationInWindow(loc);
-                if (loc[1] < bestY) {
-                    bestY = loc[1];
-                    best = child;
-                }
-            }
-            if (child instanceof ViewGroup) {
-                View sub = findTopmostKeyboardHolder((ViewGroup) child);
-                if (sub != null) {
-                    int[] loc = new int[2];
-                    sub.getLocationInWindow(loc);
-                    if (loc[1] < bestY) {
-                        bestY = loc[1];
-                        best = sub;
-                    }
-                }
-            }
-        }
-        return best;
     }
 
     public static void onStartInputView(InputMethodService service, EditorInfo info, boolean restarting) {
@@ -200,7 +146,6 @@ public final class GeniusBoardHook {
 
         GeniusBoardStripView strip = stripRef.get();
         if (strip != null) {
-            // Keep Gboard's toolbar visible when field is empty; GeniusBoard strip appears as soon as text is typed
             strip.setVisibility(View.GONE);
         }
     }
@@ -217,13 +162,12 @@ public final class GeniusBoardHook {
             suppressNextSelection = false;
             return;
         }
-        // Only trigger on collapsed cursor (no active text range selection)
         if (newSelStart != newSelEnd) return;
 
         InputConnection ic = service.getCurrentInputConnection();
         if (ic == null) return;
 
-        CharSequence beforeCs = ic.getTextBeforeCursor(220, 0);
+        CharSequence beforeCs = ic.getTextBeforeCursor(200, 0);
         if (beforeCs == null) return;
         String textBefore = beforeCs.toString();
         if (textBefore.trim().isEmpty()) {
@@ -233,18 +177,20 @@ public final class GeniusBoardHook {
         }
         if (textBefore.equals(lastQueriedText)) return;
 
-        CharSequence afterCs = ic.getTextAfterCursor(60, 0);
+        CharSequence afterCs = ic.getTextAfterCursor(40, 0);
         String textAfter = afterCs == null ? "" : afterCs.toString();
 
         if (pendingDebounce != null) {
             MAIN_HANDLER.removeCallbacks(pendingDebounce);
         }
+        // Cancel any stale in-flight HTTP request immediately so requests never queue up
+        GeniusBoardClient.cancelInFlight();
 
         final long seq = REQUEST_SEQ.incrementAndGet();
         final String snapshotBefore = textBefore;
         final String snapshotAfter = textAfter;
         final boolean endedWithBoundary = endsWithWordBoundary(snapshotBefore);
-        int delay = endedWithBoundary ? Math.min(80, GeniusBoardConfig.getDebounceMs(service)) : GeniusBoardConfig.getDebounceMs(service);
+        int delay = endedWithBoundary ? 60 : GeniusBoardConfig.getDebounceMs(service);
 
         pendingDebounce = () -> dispatchSuggest(service, seq, snapshotBefore, snapshotAfter, endedWithBoundary);
         MAIN_HANDLER.postDelayed(pendingDebounce, delay);
@@ -252,16 +198,20 @@ public final class GeniusBoardHook {
 
     public static void onFinishInput(InputMethodService service) {
         REQUEST_SEQ.incrementAndGet();
+        GeniusBoardClient.cancelInFlight();
         if (pendingDebounce != null) {
             MAIN_HANDLER.removeCallbacks(pendingDebounce);
             pendingDebounce = null;
         }
         lastQueriedText = "";
         clearUndoState();
+        GeniusBoardStripView strip = stripRef.get();
+        if (strip != null) strip.setVisibility(View.GONE);
     }
 
     public static void onServiceDestroy(InputMethodService service) {
         REQUEST_SEQ.incrementAndGet();
+        GeniusBoardClient.cancelInFlight();
         if (pendingDebounce != null) {
             MAIN_HANDLER.removeCallbacks(pendingDebounce);
             pendingDebounce = null;
@@ -313,10 +263,7 @@ public final class GeniusBoardHook {
     ) {
         lastQueriedText = textBefore;
         GeniusBoardStripView strip = stripRef.get();
-        ViewGroup root = rootViewRef.get();
-        if (strip != null) {
-            if (root != null) repositionStrip(root, strip);
-            strip.setVisibility(View.VISIBLE);
+        if (strip != null && strip.getVisibility() == View.VISIBLE) {
             strip.showLoading();
         }
 
@@ -331,6 +278,8 @@ public final class GeniusBoardHook {
             if (REQUEST_SEQ.get() != seq) return;
             GeniusBoardClient.SuggestResult res = GeniusBoardClient.suggest(
                     baseUrl, provider, model, textBefore, textAfter, currentWord, "both");
+            if (REQUEST_SEQ.get() != seq) return;
+
             Log.i(TAG, "suggest ok=" + res.ok + " ms=" + res.latencyMs
                     + " completions=" + res.completions.size()
                     + " ac=" + (res.autocorrect != null)
@@ -340,12 +289,9 @@ public final class GeniusBoardHook {
                 if (REQUEST_SEQ.get() != seq) return;
                 GeniusBoardStripView currentStrip = stripRef.get();
                 if (currentStrip == null) return;
-                ViewGroup currentRoot = rootViewRef.get();
-                if (currentRoot != null) repositionStrip(currentRoot, currentStrip);
-                currentStrip.setVisibility(View.VISIBLE);
 
                 if (!res.ok) {
-                    currentStrip.showOffline();
+                    currentStrip.setVisibility(View.GONE);
                     return;
                 }
 
@@ -358,7 +304,14 @@ public final class GeniusBoardHook {
                     }
                 }
 
+                if (res.completions.isEmpty() && shownAc == null && lastAutoCorrectedFrom == null) {
+                    currentStrip.setVisibility(View.GONE);
+                    return;
+                }
+
                 currentStrip.showSuggestions(res.completions, shownAc, lastAutoCorrectedFrom);
+                currentStrip.setVisibility(View.VISIBLE);
+                currentStrip.bringToFront();
             });
         });
     }
@@ -369,7 +322,7 @@ public final class GeniusBoardHook {
         InputConnection ic = service.getCurrentInputConnection();
         if (ic == null) return;
 
-        CharSequence beforeCs = ic.getTextBeforeCursor(64, 0);
+        CharSequence beforeCs = ic.getTextBeforeCursor(160, 0);
         String before = beforeCs == null ? "" : beforeCs.toString();
         String partial = extractTrailingWord(before);
 
@@ -385,12 +338,13 @@ public final class GeniusBoardHook {
         ic.endBatchEdit();
         clearUndoState();
 
-        // Immediately fetch next-word LLM completions for continuous typing
+        // Immediately fetch next-word LLM completions for continuous autocomplete
         final String nextBefore = (partial.isEmpty()
                 ? (before.isEmpty() || Character.isWhitespace(before.charAt(before.length() - 1)) ? before : before + " ")
                 : before.substring(0, before.length() - partial.length())) + completion + " ";
+        GeniusBoardClient.cancelInFlight();
         final long seq = REQUEST_SEQ.incrementAndGet();
-        MAIN_HANDLER.postDelayed(() -> dispatchSuggest(service, seq, nextBefore, "", false), 40);
+        MAIN_HANDLER.postDelayed(() -> dispatchSuggest(service, seq, nextBefore, "", false), 30);
     }
 
     private static boolean applyAutocorrect(GeniusBoardClient.Autocorrect ac, boolean automatic) {
@@ -402,7 +356,6 @@ public final class GeniusBoardHook {
         CharSequence beforeCs = ic.getTextBeforeCursor(80, 0);
         String before = beforeCs == null ? "" : beforeCs.toString();
 
-        // Check if text ends with original + optional trailing boundary (e.g. space/punctuation)
         String trailing = "";
         String core = before;
         while (!core.isEmpty() && isBoundaryChar(core.charAt(core.length() - 1))) {
@@ -450,7 +403,7 @@ public final class GeniusBoardHook {
         }
         clearUndoState();
         GeniusBoardStripView strip = stripRef.get();
-        if (strip != null) strip.showIdle(GeniusBoardConfig.getModel(service));
+        if (strip != null) strip.setVisibility(View.GONE);
     }
 
     private static void openSettingsFromIme() {
@@ -460,10 +413,8 @@ public final class GeniusBoardHook {
         IBinder token = strip.getWindowToken();
         GeniusBoardSettingsDialog.show(service, token, () -> {
             GeniusBoardStripView s = stripRef.get();
-            if (s != null) {
-                boolean enabled = GeniusBoardConfig.isEnabled(service);
-                s.setVisibility(enabled ? View.VISIBLE : View.GONE);
-                s.showIdle(GeniusBoardConfig.getModel(service));
+            if (s != null && !GeniusBoardConfig.isEnabled(service)) {
+                s.setVisibility(View.GONE);
             }
         });
     }

@@ -28,19 +28,12 @@ const SUGGESTED_MODELS = {
   gemini: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
 };
 
-const SYSTEM_INSTRUCTIONS = `You are an ultra-fast mobile keyboard autocomplete and autocorrect engine.
-Given the text immediately before the cursor, return ONLY a compact JSON object with NO markdown fences and NO explanation:
-{"autocorrect":null,"completions":["...","...","..."]}
+const SYSTEM_INSTRUCTIONS = `Mobile keyboard autocomplete+autocorrect. Return ONLY compact JSON (no fences):
+{"autocorrect":null,"completions":["w1","w2","w3"]}
+- completions: 3 short next words/phrases (1-2 words). If ending mid-word, return full completed words replacing the partial word.
+- autocorrect: null, OR {"original":"<misspelled word>","replacement":"<fixed>"} only for clear typos. Match user language.`;
 
-Rules:
-1. "completions": array of up to 3 short, natural suggestions (1-3 words max each).
-   - If the text ends mid-word (no trailing space), each completion MUST be the full completed word (or word + 1 next word) that replaces the partial last word. Example: "I am going to the stor" -> ["store","store now","storage"].
-   - If the text ends with a space, each completion is the next 1-2 words to insert. Example: "See you " -> ["soon","tomorrow","later"].
-2. "autocorrect": either null, or {"original":"<exact misspelled word or 2-word phrase at end>","replacement":"<corrected text>"}.
-   - Only set "autocorrect" when there is a clear typo or grammar error in the most recently typed word(s) (e.g. "teh" -> "the", "goign" -> "going", "dont" -> "don't").
-   - "original" MUST match the exact substring near the end of textBefore (excluding trailing space if any).
-   - If the text looks fine or is just an incomplete word being typed, set "autocorrect": null.
-3. Preserve the user's language (English, Hebrew, Spanish, etc.) and casing.`;
+let activeSuggestController = null;
 
 // Simple LRU cache (key -> { ts, data })
 const CACHE_TTL_MS = 60_000;
@@ -249,24 +242,40 @@ async function callOpenAI(userPrompt, model, signal) {
     throw new Error(`Codex OAuth HTTP ${res.status}: ${errText.slice(0, 200)}`);
   }
 
-  const sseText = await res.text();
+  // Stream SSE incrementally and close immediately once response.output_text.done arrives
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
   let outputText = "";
-  for (const line of sseText.split("\n")) {
-    if (!line.startsWith("data: ")) continue;
-    const payload = line.slice(6).trim();
-    if (!payload || payload === "[DONE]") continue;
-    try {
-      const evt = JSON.parse(payload);
-      if (evt.type === "response.output_text.done" && typeof evt.text === "string") {
-        outputText = evt.text;
-        break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          const evt = JSON.parse(payload);
+          if (evt.type === "response.output_text.done" && typeof evt.text === "string") {
+            outputText = evt.text;
+            reader.cancel().catch(() => {});
+            return outputText;
+          }
+          if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") {
+            outputText += evt.delta;
+          }
+        } catch {
+          // ignore non-JSON SSE lines
+        }
       }
-      if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") {
-        outputText += evt.delta;
-      }
-    } catch {
-      // ignore non-JSON SSE lines
     }
+  } finally {
+    reader.cancel().catch(() => {});
   }
   return outputText;
 }
@@ -409,9 +418,14 @@ async function handleSuggest(body) {
     };
   }
 
+  // Abort any superseded in-flight request so the backend never backs up
+  if (activeSuggestController) {
+    try { activeSuggestController.abort(); } catch {}
+  }
   const userPrompt = buildUserPrompt(body);
   const controller = new AbortController();
-  const timeoutMs = Math.min(Math.max(Number(body.timeoutMs || 5000), 500), 15000);
+  activeSuggestController = controller;
+  const timeoutMs = Math.min(Math.max(Number(body.timeoutMs || 4000), 500), 15000);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   let rawText = "";

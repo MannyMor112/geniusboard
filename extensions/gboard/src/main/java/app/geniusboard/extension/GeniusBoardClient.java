@@ -12,8 +12,19 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class GeniusBoardClient {
+    private static final AtomicReference<HttpURLConnection> ACTIVE_CONN = new AtomicReference<>(null);
+
+    public static void cancelInFlight() {
+        HttpURLConnection prev = ACTIVE_CONN.getAndSet(null);
+        if (prev != null) {
+            try {
+                prev.disconnect();
+            } catch (Throwable ignored) {}
+        }
+    }
 
     public static final class Autocorrect {
         public final String original;
@@ -54,11 +65,13 @@ public final class GeniusBoardClient {
     ) {
         HttpURLConnection conn = null;
         try {
+            cancelInFlight();
             URL url = new URL(baseUrl + "/suggest");
             conn = (HttpURLConnection) url.openConnection();
+            ACTIVE_CONN.set(conn);
             conn.setRequestMethod("POST");
-            conn.setConnectTimeout(1500);
-            conn.setReadTimeout(4500);
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(3500);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "application/json");
@@ -112,7 +125,10 @@ public final class GeniusBoardClient {
         } catch (Exception e) {
             return new SuggestResult(false, null, new ArrayList<>(), 0, e.getMessage());
         } finally {
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                ACTIVE_CONN.compareAndSet(conn, null);
+                conn.disconnect();
+            }
         }
     }
 
@@ -148,7 +164,10 @@ public final class GeniusBoardClient {
         } catch (Exception e) {
             return "Offline (" + baseUrl + "): " + e.getMessage();
         } finally {
-            if (conn != null) conn.disconnect();
+            if (conn != null) {
+                ACTIVE_CONN.compareAndSet(conn, null);
+                conn.disconnect();
+            }
         }
     }
 

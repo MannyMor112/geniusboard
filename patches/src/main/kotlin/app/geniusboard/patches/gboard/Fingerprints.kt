@@ -63,3 +63,10 @@ object ApkSignatureCheckFingerprint : Fingerprint(
         opcode(Opcode.THROW)
     )
 )
+
+object CandidatesHolderInitFingerprint : Fingerprint(
+    definingClass = "Lcom/google/android/apps/inputmethod/latin/keyboard/widget/LatinFixedCountCandidatesHolderView;",
+    name = "<init>",
+    returnType = "V",
+    parameters = listOf("Landroid/content/Context;", "Landroid/util/AttributeSet;")
+)

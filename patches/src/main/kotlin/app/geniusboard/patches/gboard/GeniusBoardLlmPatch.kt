@@ -35,21 +35,19 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 2. onCreateInputView(): wrap every return-object with GeniusBoardHook.wrapInputView(view)
-        InputMethodServiceOnCreateInputViewFingerprint.method.apply {
+        // 2. LatinFixedCountCandidatesHolderView.<init>(Context, AttributeSet): mount GeniusBoard directly into Gboard's suggestion bar
+        CandidatesHolderInitFingerprint.method.apply {
             val returnIndices = implementation!!.instructions
                 .withIndex()
-                .filter { it.value.opcode == Opcode.RETURN_OBJECT }
+                .filter { it.value.opcode == Opcode.RETURN_VOID }
                 .map { it.index }
                 .reversed()
 
             for (idx in returnIndices) {
-                val reg = (implementation!!.instructions[idx] as OneRegisterInstruction).registerA
                 addInstructions(
                     idx,
                     """
-                        invoke-static { v$reg }, $HOOK_CLASS->wrapInputView(Landroid/view/View;)Landroid/view/View;
-                        move-result-object v$reg
+                        invoke-static { p0 }, $HOOK_CLASS->onCandidatesHolderCreated(Landroid/view/View;)V
                     """
                 )
             }
