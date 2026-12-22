@@ -2,18 +2,24 @@ package app.geniusboard.patches.gboard
 
 import app.geniusboard.patches.gboard.Constants.COMPATIBILITY_GBOARD
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
+import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
+import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceXml
+import app.morphe.patcher.util.smali.ExternalLabel
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 
 private const val HOOK_CLASS = "Lapp/geniusboard/extension/GeniusBoardHook;"
 
 @Suppress("unused")
 val geniusBoardLlmPatch = patch(
     name = "GeniusBoard LLM",
-    description = "Adds a local LLM autocomplete and autocorrect strip (OpenAI, Gemini, Claude) and settings UI to Gboard.",
+    description = "Injects local LLM autocomplete and autocorrect (OpenAI, Gemini, Claude) directly into Gboard's native suggestion bar with no extra banner.",
     default = true
 ) {
     compatibleWith(COMPATIBILITY_GBOARD)
@@ -27,33 +33,170 @@ val geniusBoardLlmPatch = patch(
                 ?.setAttribute("android:usesCleartextTraffic", "true")
         }
 
-        // 1. onCreate()
-        InputMethodServiceOnCreateFingerprint.method.addInstructions(
-            0,
-            """
-                invoke-static { p0 }, $HOOK_CLASS->onServiceCreate(Landroid/inputmethodservice/InputMethodService;)V
-            """
-        )
+        // Resolve Gboard's obfuscated Candidate, Candidate.Builder, and CandidatesHolder symbols dynamically.
+        val candidateClassDef = CandidateToStringFingerprint.originalClassDef
+        val candidateType = candidateClassDef.type
+        val toStringInstructions = CandidateToStringFingerprint.method.implementation?.instructions
+            ?: throw PatchException("Candidate.toString() has no implementation")
 
-        // 2. LatinFixedCountCandidatesHolderView.<init>(Context, AttributeSet): mount GeniusBoard directly into Gboard's suggestion bar
-        CandidatesHolderInitFingerprint.method.apply {
-            val returnIndices = implementation!!.instructions
-                .withIndex()
-                .filter { it.value.opcode == Opcode.RETURN_VOID }
-                .map { it.index }
-                .reversed()
+        var candTextField: String? = null
+        var candContentDescField: String? = null
+        var candAutoCorrectField: String? = null
+        val candIntFields = mutableListOf<String>()
 
-            for (idx in returnIndices) {
-                addInstructions(
-                    idx,
-                    """
-                        invoke-static { p0 }, $HOOK_CLASS->onCandidatesHolderCreated(Landroid/view/View;)V
-                    """
-                )
+        for (ins in toStringInstructions) {
+            if (ins !is ReferenceInstruction) continue
+            val fieldRef = ins.reference as? FieldReference ?: continue
+            if (fieldRef.definingClass != candidateType) continue
+            when {
+                ins.opcode == Opcode.IGET_OBJECT && fieldRef.type == "Ljava/lang/CharSequence;" && candTextField == null ->
+                    candTextField = fieldRef.name
+                ins.opcode == Opcode.IGET_OBJECT && fieldRef.type == "Ljava/lang/String;" && candContentDescField == null ->
+                    candContentDescField = fieldRef.name
+                ins.opcode == Opcode.IGET_BOOLEAN && fieldRef.type == "Z" && candAutoCorrectField == null ->
+                    candAutoCorrectField = fieldRef.name
+                ins.opcode == Opcode.IGET && fieldRef.type == "I" ->
+                    candIntFields.add(fieldRef.name)
             }
         }
 
-        // 3. onStartInputView(EditorInfo, boolean)
+        if (candTextField == null || candContentDescField == null || candAutoCorrectField == null || candIntFields.size < 3) {
+            throw PatchException(
+                "Failed to resolve Candidate fields from toString(): text=$candTextField, " +
+                    "desc=$candContentDescField, ac=$candAutoCorrectField, ints=$candIntFields"
+            )
+        }
+        // Index 0 is renderStyle (used in packed-switch); index 1 is position; index 2 is rank.
+        val candPosField = candIntFields[1]
+        val candRankField = candIntFields[2]
+
+        val builderType = CandidateBuilderBuildFingerprint.originalClassDef.type
+        val builderBuildMethod = CandidateBuilderBuildFingerprint.method.name
+        val builderJavaName = builderType.removePrefix("L").removeSuffix(";").replace('/', '.')
+
+        val candidateInit = candidateClassDef.methods.firstOrNull {
+            it.name == "<init>" && it.parameterTypes == listOf(builderType)
+        } ?: throw PatchException("Failed to locate Candidate.<init>($builderType)V")
+
+        val initInstructions = candidateInit.implementation?.instructions?.toList()
+            ?: throw PatchException("Candidate.<init> has no implementation")
+
+        val candToBuilderField = mutableMapOf<String, String>()
+        for (i in 0 until initInstructions.size - 1) {
+            val insGet = initInstructions[i]
+            val insPut = initInstructions[i + 1]
+            if (insGet !is ReferenceInstruction || insPut !is ReferenceInstruction) continue
+            if (!insGet.opcode.name.startsWith("IGET") || !insPut.opcode.name.startsWith("IPUT")) continue
+            val getRef = insGet.reference as? FieldReference ?: continue
+            val putRef = insPut.reference as? FieldReference ?: continue
+            if (getRef.definingClass == builderType && putRef.definingClass == candidateType) {
+                candToBuilderField[putRef.name] = getRef.name
+            }
+        }
+
+        val builderTextField = candToBuilderField[candTextField] ?: candTextField
+        val builderContentDescField = candToBuilderField[candContentDescField] ?: candContentDescField
+        val builderAutoCorrectField = candToBuilderField[candAutoCorrectField] ?: candAutoCorrectField
+        val builderRankField = candToBuilderField[candRankField] ?: candRankField
+        val builderPosField = candToBuilderField[candPosField] ?: candPosField
+
+        val requiredBuilderFields = mapOf(
+            "text" to builderTextField,
+            "contentDesc" to builderContentDescField,
+            "autoCorrect" to builderAutoCorrectField,
+            "rank" to builderRankField,
+            "position" to builderPosField
+        )
+        val actualBuilderFieldNames = CandidateBuilderBuildFingerprint.originalClassDef.fields.map { it.name }.toSet()
+        for ((label, name) in requiredBuilderFields) {
+            if (name !in actualBuilderFieldNames) {
+                throw PatchException("Resolved builder field '$label' -> '$name' does not exist on $builderType")
+            }
+        }
+
+        val holderClearMethod = HolderClearCandidatesFingerprint.method.name
+        val holderSetMethod = HolderSetCandidatesFingerprint.method.name
+
+        val nativeBindings = listOf(
+            builderJavaName,
+            builderBuildMethod,
+            builderTextField,
+            builderContentDescField,
+            builderAutoCorrectField,
+            builderRankField,
+            builderPosField,
+            holderClearMethod,
+            holderSetMethod
+        ).joinToString("|")
+
+        // 1. onCreate(): initialize native reflection bridge
+        InputMethodServiceOnCreateFingerprint.method.addInstructions(
+            0,
+            """
+                const-string v0, "$nativeBindings"
+                invoke-static { p0, v0 }, $HOOK_CLASS->onServiceCreate(Landroid/inputmethodservice/InputMethodService;Ljava/lang/String;)V
+            """
+        )
+
+        // 2. LatinFixedCountCandidatesHolderView.appendCandidatesInternal(List, ArrayList): capture holder & preserve LLM results
+        AppendCandidatesInternalFingerprint.method.addInstructions(
+            0,
+            """
+                invoke-static { p0, p1 }, $HOOK_CLASS->onStockCandidatesBound(Landroid/view/View;Ljava/util/List;)V
+            """
+        )
+
+        // 3. Intercept taps on synthetic GeniusBoard candidates inside Gboard's candidate-select handler
+        CandidateSelectFingerprint.method.apply {
+            val strIdx = CandidateSelectFingerprint.instructionMatches.first().index
+            val instructions = implementation!!.instructions
+            val startIdx = (strIdx - 60).coerceAtLeast(0)
+
+            var igetIdx = -1
+            for (i in strIdx - 1 downTo startIdx) {
+                val ins = instructions[i]
+                if (ins.opcode == Opcode.IGET_OBJECT && ins is ReferenceInstruction) {
+                    val ref = ins.reference as? FieldReference
+                    if (ref != null && ref.type == candidateType) {
+                        igetIdx = i
+                        break
+                    }
+                }
+            }
+            if (igetIdx < 0 || igetIdx + 1 >= instructions.size) {
+                throw PatchException("Could not locate Candidate field read before CANDIDATE_SELECT log")
+            }
+
+            val candIns = instructions[igetIdx] as? TwoRegisterInstruction
+                ?: throw PatchException("Unexpected instruction format for Candidate iget-object at $igetIdx")
+            val nextIns = instructions[igetIdx + 1]
+            val nextRef = (nextIns as? ReferenceInstruction)?.reference as? FieldReference
+            if (nextIns.opcode != Opcode.IGET || nextRef == null || nextRef.definingClass != candidateType || nextRef.type != "I") {
+                throw PatchException("Expected Candidate int iget immediately after $igetIdx, found ${nextIns.opcode} $nextRef")
+            }
+            val scratchIns = nextIns as? TwoRegisterInstruction
+                ?: throw PatchException("Unexpected instruction format for Candidate int iget at ${igetIdx + 1}")
+
+            val candReg = candIns.registerA
+            val scratchReg = scratchIns.registerA
+            if (candReg > 15 || scratchReg > 15) {
+                throw PatchException("Candidate select registers out of 4-bit range: cand=v$candReg, scratch=v$scratchReg")
+            }
+
+            addInstructionsWithLabels(
+                igetIdx + 1,
+                """
+                    invoke-static { v$candReg }, $HOOK_CLASS->onCandidateSelected(Ljava/lang/Object;)Z
+                    move-result v$scratchReg
+                    if-eqz v$scratchReg, :gb_stock_candidate
+                    const/4 v$scratchReg, 0x1
+                    return v$scratchReg
+                """,
+                ExternalLabel("gb_stock_candidate", getInstruction(igetIdx + 1))
+            )
+        }
+
+        // 4. onStartInputView(EditorInfo, boolean)
         InputMethodServiceOnStartInputViewFingerprint.method.addInstructions(
             0,
             """
@@ -61,7 +204,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 4. onUpdateSelection(int, int, int, int, int, int)
+        // 5. onUpdateSelection(int, int, int, int, int, int)
         InputMethodServiceOnUpdateSelectionFingerprint.method.addInstructions(
             0,
             """
@@ -69,7 +212,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 5. onFinishInput()
+        // 6. onFinishInput()
         InputMethodServiceOnFinishInputFingerprint.method.addInstructions(
             0,
             """
@@ -77,7 +220,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 6. onDestroy()
+        // 7. onDestroy()
         InputMethodServiceOnDestroyFingerprint.method.addInstructions(
             0,
             """
@@ -85,7 +228,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 7. SettingsActivity.onCreate(Bundle) -> inject GeniusBoard settings button
+        // 8. SettingsActivity.onCreate(Bundle) -> inject GeniusBoard settings button
         SettingsActivityOnCreateFingerprint.method.addInstructions(
             0,
             """
@@ -93,7 +236,7 @@ val geniusBoardLlmPatch = patch(
             """
         )
 
-        // 8. Bypass Gboard's internal APK signing certificate check so re-signed builds run cleanly
+        // 9. Bypass Gboard's internal APK signing certificate check so re-signed builds run cleanly
         ApkSignatureCheckFingerprint.method.replaceInstruction(
             ApkSignatureCheckFingerprint.instructionMatches.last().index,
             "return-void"

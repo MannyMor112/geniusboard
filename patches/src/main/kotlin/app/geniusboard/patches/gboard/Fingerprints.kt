@@ -1,22 +1,18 @@
 package app.geniusboard.patches.gboard
 
 import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.methodCall
 import app.morphe.patcher.opcode
 import app.morphe.patcher.string
 import com.android.tools.smali.dexlib2.Opcode
 
 private const val IMS_SUPERCLASS = "Landroid/inputmethodservice/InputMethodService;"
+private const val CANDIDATES_HOLDER_CLASS =
+    "Lcom/google/android/apps/inputmethod/latin/keyboard/widget/LatinFixedCountCandidatesHolderView;"
 
 object InputMethodServiceOnCreateFingerprint : Fingerprint(
     name = "onCreate",
     returnType = "V",
-    parameters = listOf(),
-    custom = { _, classDef -> classDef.superclass == IMS_SUPERCLASS }
-)
-
-object InputMethodServiceOnCreateInputViewFingerprint : Fingerprint(
-    name = "onCreateInputView",
-    returnType = "Landroid/view/View;",
     parameters = listOf(),
     custom = { _, classDef -> classDef.superclass == IMS_SUPERCLASS }
 )
@@ -64,9 +60,53 @@ object ApkSignatureCheckFingerprint : Fingerprint(
     )
 )
 
-object CandidatesHolderInitFingerprint : Fingerprint(
-    definingClass = "Lcom/google/android/apps/inputmethod/latin/keyboard/widget/LatinFixedCountCandidatesHolderView;",
-    name = "<init>",
+object CandidateToStringFingerprint : Fingerprint(
+    name = "toString",
+    returnType = "Ljava/lang/String;",
+    parameters = emptyList(),
+    filters = listOf(
+        string("Candidate : text = '")
+    )
+)
+
+object CandidateBuilderBuildFingerprint : Fingerprint(
+    parameters = emptyList(),
+    filters = listOf(
+        string("Image model %s is not supported")
+    )
+)
+
+object AppendCandidatesInternalFingerprint : Fingerprint(
+    definingClass = CANDIDATES_HOLDER_CLASS,
     returnType = "V",
-    parameters = listOf("Landroid/content/Context;", "Landroid/util/AttributeSet;")
+    parameters = listOf("Ljava/util/List;", "Ljava/util/ArrayList;"),
+    filters = listOf(
+        string("appendCandidatesInternal")
+    )
+)
+
+object HolderSetCandidatesFingerprint : Fingerprint(
+    definingClass = CANDIDATES_HOLDER_CLASS,
+    returnType = "V",
+    parameters = listOf("Ljava/util/List;")
+)
+
+object HolderClearCandidatesFingerprint : Fingerprint(
+    definingClass = CANDIDATES_HOLDER_CLASS,
+    returnType = "V",
+    parameters = emptyList(),
+    filters = listOf(
+        methodCall(
+            name = "setVisibility",
+            parameters = listOf("I")
+        )
+    )
+)
+
+object CandidateSelectFingerprint : Fingerprint(
+    returnType = "Z",
+    custom = { _, classDef -> classDef.superclass == IMS_SUPERCLASS },
+    filters = listOf(
+        string("CANDIDATE_SELECT: expected text candidate")
+    )
 )
