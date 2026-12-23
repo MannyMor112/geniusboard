@@ -7,6 +7,9 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
 ## Features
 
 - **Native 3-Slot Suggestion Bar (Zero Extra Banners):** Populates Gboard's existing `LatinFixedCountCandidatesHolderView` directly and intercepts taps inside Gboard's candidate-select handler. Stock suggestions stay visible while the LLM responds, and AI suggestions carry a toggleable `✦ ` badge (stripped on insert) so you can tell when the LLM is active.
+- **Finishes Your Sentence:** The AI reads up to the last 600 characters of your message and suggests the next few words, not just one.
+  - Suggestions stay in the bar while you type towards them, and the rest of a longer phrase appears as soon as you tap its first part.
+  - Slots are sized to fit their text, and Gboard's own words fill any space left over.
 - **Native Settings Row & Material You Sheet:** Adds a native `✦ GeniusBoard LLM` row at the top of Gboard Settings (no floating button) that opens a high-contrast pill-chip settings dialog with live `Last AI suggestion` telemetry.
 - **Built-in Standalone Sign-In (`direct` mode, default):** Talks directly to provider HTTPS endpoints from inside Gboard so it never gets "unplugged" when Termux restarts:
   - **OpenAI (ChatGPT browser OAuth PKCE):** Tap **Sign in with OpenAI** in Gboard Settings → `✦ GeniusBoard LLM` to sign in via an in-app browser sheet (Custom Tab) with a loopback callback (`localhost:1455`). The sheet deliberately leaves part of Gboard visible, because Power saving blocks the callback once Gboard is fully covered. It includes automatic token refresh and a **Paste & Finish** redirect URL fallback. Or paste an `OPENAI_API_KEY` under Advanced Settings.
@@ -14,7 +17,7 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
   - **Claude:** Tap **Get Claude API Key** to grab a key from Anthropic Console and paste it in (default `claude-haiku-4-5`).
 - **Model Presets & Fast Latency:**
   - Preset picker includes `gpt-6-luna`, `gpt-5.6-luna`, `gpt-6.1-terra`, `gpt-5.6-terra`, `gpt-6.2-sol`, `gemini-2.5-flash-lite`, `gemini-2.5-flash`, `claude-haiku-4-5`, `claude-sonnet-4-6` (custom model IDs also supported).
-  - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, early SSE stream exit, in-flight request cancellation, and a 128-entry on-device LRU cache.
+  - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, reused connections, and a 128-entry on-device LRU cache.
 - **Screen Context (optional, off by default):** Suggestions can use the chat or page you are typing in, so they fit the conversation. Turn it on in **✦ GeniusBoard LLM** → **Screen Context**, then allow **GeniusBoard screen context** in Android's Accessibility settings.
   - **Also follow me between apps** adds the last two apps you looked at. This is kept in memory only, for up to 10 minutes.
   - Visible text is sent to your chosen AI provider while you type. **Show What the AI Last Saw** displays exactly what was sent.

@@ -170,6 +170,9 @@ val geniusBoardLlmPatch = patch(
         val holderClearMethod = HolderClearCandidatesFingerprint.method.name
         val holderSetMethod = HolderSetCandidatesFingerprint.method.name
 
+        val controllerAppend = KeyboardAppendCandidatesFingerprint.method
+        val controllerAvailable = KeyboardCandidatesUpdatedFingerprint.method
+
         val nativeBindings = listOf(
             builderJavaName,
             builderBuildMethod,
@@ -179,7 +182,9 @@ val geniusBoardLlmPatch = patch(
             builderRankField,
             builderPosField,
             holderClearMethod,
-            holderSetMethod
+            holderSetMethod,
+            controllerAppend.name,
+            controllerAvailable.name
         ).joinToString("|")
 
         // 1. onCreate(): initialize native reflection bridge
@@ -197,6 +202,16 @@ val geniusBoardLlmPatch = patch(
             """
                 invoke-static { p0, p1 }, $HOOK_CLASS->onStockCandidatesBound(Landroid/view/View;Ljava/util/List;)V
             """
+        )
+
+        // 2b. The keyboard object that swaps the bar between suggestions and the toolbar
+        controllerAppend.addInstructions(
+            0,
+            "invoke-static { p0 }, $HOOK_CLASS->onBarController(Ljava/lang/Object;)V"
+        )
+        controllerAvailable.addInstructions(
+            0,
+            "invoke-static { p0, p1 }, $HOOK_CLASS->onStockAvailability(Ljava/lang/Object;Z)V"
         )
 
         // 3. Intercept taps on synthetic GeniusBoard candidates inside Gboard's candidate-select handler

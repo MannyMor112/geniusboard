@@ -9,8 +9,10 @@ import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -18,8 +20,10 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -27,7 +31,12 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class GeniusBoardHook {
     private static final String TAG = "GeniusBoard";
-    private static final long CACHE_REAPPLY_TTL_MS = 10_000L;
+    /** Enough to cover a long message; predictions are matched against this text. */
+    private static final int TEXT_CHARS = 1000;
+    /** One request may still be answering earlier text while a second one covers the latest. */
+    private static final int MAX_REQUESTS = 2;
+    private static final int BOUNDARY_DELAY_MS = 40;
+    private static final String SOFT_KEY_VIEW = "com.google.android.libraries.inputmethod.widgets.SoftKeyView";
 
     private enum ActionType {
         COMPLETION,
@@ -39,6 +48,7 @@ public final class GeniusBoardHook {
         final ActionType type;
         final String displayText;
         final String text;
+        /** COMPLETION: the whole text before the cursor once accepted. Otherwise the word being replaced. */
         final String original;
 
         CandidateAction(ActionType type, String displayText, String text, String original) {
@@ -49,27 +59,17 @@ public final class GeniusBoardHook {
         }
     }
 
-    private static final class CachedSuggestions {
-        final String textBefore;
-        final List<CandidateAction> actions;
-        final long timestampMs;
-
-        CachedSuggestions(String textBefore, List<CandidateAction> actions, long timestampMs) {
-            this.textBefore = textBefore;
-            this.actions = actions;
-            this.timestampMs = timestampMs;
-        }
-    }
-
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
-    private static final AtomicLong REQUEST_SEQ = new AtomicLong(0);
+    private static final AtomicLong SESSION = new AtomicLong(0);
     private static final String GENIUS_PREF_KEY = "geniusboard_llm_settings";
     private static final Map<Object, CandidateAction> GENIUS_CANDIDATES =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     private static WeakReference<InputMethodService> serviceRef = new WeakReference<>(null);
     private static WeakReference<View> candidatesHolderRef = new WeakReference<>(null);
+    /** Gboard's object that switches the bar between suggestions and its toolbar. */
+    private static WeakReference<Object> barControllerRef = new WeakReference<>(null);
     private static WeakReference<Activity> settingsActivityRef = new WeakReference<>(null);
 
     // Native Gboard reflection bridge (resolved dynamically at patch time)
@@ -85,9 +85,23 @@ public final class GeniusBoardHook {
     private static Method holderSetMethod;
     private static String holderClearMethodName;
     private static String holderSetMethodName;
+    private static String controllerAppendMethodName;
+    private static String controllerAvailableMethodName;
 
     private static volatile boolean applyingLlmCandidates = false;
-    private static volatile CachedSuggestions cachedSuggestions = null;
+
+    // Suggestion state, main thread only
+    private static final SuggestionStore STORE = new SuggestionStore();
+    private static final Set<String> KEPT_SPELLINGS = new HashSet<>();
+    private static List<Object> stockCandidates = Collections.emptyList();
+    /** What is in the bar when it holds AI suggestions, else empty. */
+    private static List<String> shownKey = Collections.emptyList();
+    /** Undo or "did you mean" chip, shown only while the text is exactly {@link #undoText}. */
+    private static CandidateAction undoAction;
+    private static String undoText;
+    private static String textAfterAutoSpace;
+    private static String waitingText;
+    private static int activeRequests = 0;
 
     // Live telemetry shown in Settings UI
     private static volatile long lastSuccessWallMs = 0L;
@@ -97,8 +111,7 @@ public final class GeniusBoardHook {
 
     private static Runnable pendingDebounce;
     private static boolean sensitiveField = false;
-    private static volatile boolean suppressNextSelection = false;
-    private static String lastQueriedText = "";
+    private static String lastText = "";
     private static String lastAutoCorrectedFrom = null;
     private static String lastAutoCorrectedTo = null;
     private static String lastTrailingDelimiter = "";
@@ -129,7 +142,7 @@ public final class GeniusBoardHook {
         }
         try {
             String[] parts = nativeBindings.split("\\|");
-            if (parts.length != 9) {
+            if (parts.length != 11) {
                 Log.e(TAG, "Invalid native bindings count: " + parts.length);
                 return;
             }
@@ -142,6 +155,8 @@ public final class GeniusBoardHook {
             String posFieldName = parts[6];
             holderClearMethodName = parts[7];
             holderSetMethodName = parts[8];
+            controllerAppendMethodName = parts[9];
+            controllerAvailableMethodName = parts[10];
 
             ClassLoader cl = service.getClassLoader();
             Class<?> builderClass = Class.forName(builderClassName, false, cl);
@@ -201,26 +216,57 @@ public final class GeniusBoardHook {
         candidatesHolderRef = new WeakReference<>(holder);
         if (applyingLlmCandidates || !nativeBridgeReady || sensitiveField) return;
 
-        InputMethodService service = serviceRef.get();
-        if (service == null || !GeniusBoardConfig.isEnabled(service)) return;
+        // Gboard just replaced whatever was in the bar with its own suggestions.
+        stockCandidates = candidates == null ? Collections.emptyList() : new ArrayList<>(candidates);
+        shownKey = Collections.emptyList();
+        renderSoon();
+    }
 
-        CachedSuggestions cached = cachedSuggestions;
-        if (cached != null
-                && !cached.actions.isEmpty()
-                && cached.textBefore.equals(lastQueriedText)
-                && (SystemClock.elapsedRealtime() - cached.timestampMs) < CACHE_REAPPLY_TTL_MS) {
-            final CachedSuggestions snapshot = cached;
-            MAIN_HANDLER.post(() -> {
-                InputMethodService svc = serviceRef.get();
-                if (svc == null || sensitiveField || !GeniusBoardConfig.isEnabled(svc)) return;
-                if (cachedSuggestions != snapshot) return;
-                InputConnection ic = svc.getCurrentInputConnection();
-                if (ic == null) return;
-                CharSequence beforeCs = ic.getTextBeforeCursor(200, 0);
-                if (beforeCs == null || !snapshot.textBefore.equals(beforeCs.toString())) return;
-                pushToNativeHolder(snapshot.actions);
-            });
+    /** Called when Gboard is about to put suggestions in the bar. */
+    public static void onBarController(Object controller) {
+        if (barControllerRef.get() != controller) barControllerRef = new WeakReference<>(controller);
+    }
+
+    /** Called when Gboard announces whether it has suggestions; without any it shows its toolbar instead. */
+    public static void onStockAvailability(Object controller, boolean available) {
+        onBarController(controller);
+        if (available || applyingLlmCandidates) return;
+        stockCandidates = Collections.emptyList();
+        shownKey = Collections.emptyList();
+        renderSoon();
+    }
+
+    private static void renderSoon() {
+        MAIN_HANDLER.post(() -> {
+            InputMethodService service = serviceRef.get();
+            if (service == null || sensitiveField || !GeniusBoardConfig.isEnabled(service)) return;
+            String live = textBeforeCursor(service);
+            if (live != null) render(service, live);
+        });
+    }
+
+    /** Brings the suggestion bar back with {@code candidates} after Gboard replaced it with its toolbar. */
+    private static boolean revealBar(List<Object> candidates) throws ReflectiveOperationException {
+        InputMethodService service = serviceRef.get();
+        Object controller = barControllerRef.get();
+        // Gboard manages its own keyboard view, so isInputViewShown() says nothing useful here.
+        boolean keyboardShown = service != null && service.getWindow() != null && service.getWindow().isShowing();
+        if (controller == null || !keyboardShown) {
+            Log.i(TAG, "bar not available: controller=" + (controller != null) + " keyboard=" + keyboardShown);
+            return false;
         }
+        Class<?>[] params = {List.class, builderBuildMethod.getReturnType(), boolean.class};
+        Method append = findMethod(controller.getClass(), controllerAppendMethodName, params);
+        if (append == null) return false;
+        append.invoke(controller, candidates, null, false);
+        return true;
+    }
+
+    private static void showToolbar() throws ReflectiveOperationException {
+        Object controller = barControllerRef.get();
+        Method available = controller == null ? null
+                : findMethod(controller.getClass(), controllerAvailableMethodName, boolean.class);
+        if (available != null) available.invoke(controller, false);
     }
 
     public static boolean onCandidateSelected(Object candidateObj) {
@@ -230,7 +276,7 @@ public final class GeniusBoardHook {
 
         try {
             if (action.type == ActionType.COMPLETION) {
-                applyCompletion(action.text);
+                applyCompletion(action);
             } else if (action.type == ActionType.AUTOCORRECT) {
                 applyAutocorrect(new GeniusBoardClient.Autocorrect(action.original, action.text), false);
             } else if (action.type == ActionType.UNDO) {
@@ -247,9 +293,7 @@ public final class GeniusBoardHook {
         serviceRef = new WeakReference<>(service);
         sensitiveField = isSensitiveField(info);
         ScreenContext.onTypingStarted(service, info, sensitiveField);
-        lastQueriedText = "";
-        cachedSuggestions = null;
-        clearUndoState();
+        resetSuggestions();
     }
 
     public static void onUpdateSelection(
@@ -260,68 +304,83 @@ public final class GeniusBoardHook {
     ) {
         serviceRef = new WeakReference<>(service);
         if (sensitiveField || !nativeBridgeReady || !GeniusBoardConfig.isEnabled(service)) return;
-        if (suppressNextSelection) {
-            suppressNextSelection = false;
-            return;
-        }
         if (newSelStart != newSelEnd) return;
 
-        InputConnection ic = service.getCurrentInputConnection();
-        if (ic == null) return;
-
-        CharSequence beforeCs = ic.getTextBeforeCursor(200, 0);
-        if (beforeCs == null) return;
-        String textBefore = beforeCs.toString();
-        if (textBefore.trim().isEmpty()) {
-            REQUEST_SEQ.incrementAndGet();
-            GeniusBoardClient.cancelInFlight();
-            lastQueriedText = "";
-            cachedSuggestions = null;
-            return;
-        }
-        if (textBefore.equals(lastQueriedText)) return;
-        ScreenContext.onTyping(service);
-
-        cachedSuggestions = null;
-        CharSequence afterCs = ic.getTextAfterCursor(40, 0);
-        String textAfter = afterCs == null ? "" : afterCs.toString();
-
-        if (pendingDebounce != null) {
-            MAIN_HANDLER.removeCallbacks(pendingDebounce);
-        }
-        GeniusBoardClient.cancelInFlight();
-
-        final long seq = REQUEST_SEQ.incrementAndGet();
-        final String snapshotBefore = textBefore;
-        final String snapshotAfter = textAfter;
-        final boolean endedWithBoundary = endsWithWordBoundary(snapshotBefore);
-        int delay = endedWithBoundary ? 40 : GeniusBoardConfig.getDebounceMs(service);
-
-        pendingDebounce = () -> dispatchSuggest(service, seq, snapshotBefore, snapshotAfter, endedWithBoundary);
-        MAIN_HANDLER.postDelayed(pendingDebounce, delay);
+        String text = textBeforeCursor(service);
+        if (text == null || text.equals(lastText)) return;
+        if (removeAutoSpace(service, text)) return;
+        onTextChanged(service, text);
     }
 
     public static void onFinishInput(InputMethodService service) {
-        REQUEST_SEQ.incrementAndGet();
-        GeniusBoardClient.cancelInFlight();
-        if (pendingDebounce != null) {
-            MAIN_HANDLER.removeCallbacks(pendingDebounce);
-            pendingDebounce = null;
-        }
-        lastQueriedText = "";
-        cachedSuggestions = null;
-        clearUndoState();
+        resetSuggestions();
         ScreenContext.onTypingStopped();
     }
 
     public static void onServiceDestroy(InputMethodService service) {
-        REQUEST_SEQ.incrementAndGet();
-        GeniusBoardClient.cancelInFlight();
+        resetSuggestions();
+    }
+
+    private static void resetSuggestions() {
+        SESSION.incrementAndGet();
+        cancelPendingRequest();
+        STORE.clear();
+        KEPT_SPELLINGS.clear();
+        stockCandidates = Collections.emptyList();
+        shownKey = Collections.emptyList();
+        textAfterAutoSpace = null;
+        lastText = "";
+        clearUndoState();
+    }
+
+    private static void cancelPendingRequest() {
+        waitingText = null;
         if (pendingDebounce != null) {
             MAIN_HANDLER.removeCallbacks(pendingDebounce);
             pendingDebounce = null;
         }
-        cachedSuggestions = null;
+    }
+
+    private static String textBeforeCursor(InputMethodService service) {
+        InputConnection ic = service.getCurrentInputConnection();
+        CharSequence before = ic == null ? null : ic.getTextBeforeCursor(TEXT_CHARS, 0);
+        return before == null ? null : before.toString();
+    }
+
+    /** Shows what already fits the new text at once, then asks the AI about it. */
+    private static void onTextChanged(InputMethodService service, String text) {
+        lastText = text;
+        cancelPendingRequest();
+        render(service, text);
+        if (text.trim().isEmpty()) return;
+        ScreenContext.onTyping(service);
+
+        boolean atBoundary = SuggestionStore.endsAtBoundary(text);
+        if (!atBoundary && STORE.match(text, 0).size() >= 2) return;
+        pendingDebounce = () -> {
+            pendingDebounce = null;
+            request(service, text);
+        };
+        MAIN_HANDLER.postDelayed(pendingDebounce,
+                atBoundary ? BOUNDARY_DELAY_MS : GeniusBoardConfig.getDebounceMs(service));
+    }
+
+    /** After an accepted suggestion added a space, typing "?" should give "word?" and not "word ?". */
+    private static boolean removeAutoSpace(InputMethodService service, String text) {
+        String accepted = textAfterAutoSpace;
+        textAfterAutoSpace = null;
+        if (accepted == null || text.length() != accepted.length() + 1 || !text.startsWith(accepted)) return false;
+        char typed = text.charAt(text.length() - 1);
+        if (".,!?;:".indexOf(typed) < 0) return false;
+        InputConnection ic = service.getCurrentInputConnection();
+        if (ic == null) return false;
+        ic.beginBatchEdit();
+        ic.finishComposingText();
+        ic.deleteSurroundingText(2, 0);
+        ic.commitText(String.valueOf(typed), 1);
+        ic.endBatchEdit();
+        onTextChanged(service, accepted.substring(0, accepted.length() - 1) + typed);
+        return true;
     }
 
     public static void onSettingsActivityCreate(Activity activity) {
@@ -489,112 +548,152 @@ public final class GeniusBoardHook {
         return null;
     }
 
-    private static void dispatchSuggest(
-            InputMethodService service,
-            long seq,
-            String textBefore,
-            String textAfter,
-            boolean endedWithBoundary
-    ) {
-        lastQueriedText = textBefore;
-
+    private static void request(InputMethodService service, String textBefore) {
+        if (activeRequests >= MAX_REQUESTS) {
+            waitingText = textBefore;
+            return;
+        }
+        activeRequests++;
+        final long session = SESSION.get();
         final Context appCtx = service.getApplicationContext();
-        final String acMode = GeniusBoardConfig.getAutocorrectMode(appCtx);
+        InputConnection ic = service.getCurrentInputConnection();
+        CharSequence afterCs = ic == null ? null : ic.getTextAfterCursor(40, 0);
+        final String textAfter = afterCs == null ? "" : afterCs.toString();
         final String model = GeniusBoardConfig.getModel(appCtx);
-        final boolean showBadge = GeniusBoardConfig.isShowAiBadge(appCtx);
-        final String currentWord = extractTrailingWord(textBefore);
 
         EXECUTOR.execute(() -> {
-            if (REQUEST_SEQ.get() != seq) return;
-            GeniusBoardClient.SuggestResult res = GeniusBoardClient.suggest(
-                    appCtx, textBefore, textAfter, currentWord, "both", false, ScreenContext.forPrompt(appCtx));
-            if (REQUEST_SEQ.get() != seq) return;
-
-            Log.i(TAG, "suggest ok=" + res.ok + " ms=" + res.latencyMs
-                    + " completions=" + res.completions.size()
-                    + " ac=" + (res.autocorrect != null)
-                    + (res.error != null ? " err=" + res.error : ""));
-
-            if (!res.ok) return;
-
-            if (!res.completions.isEmpty()) {
-                StringBuilder preview = new StringBuilder();
-                for (int i = 0; i < Math.min(3, res.completions.size()); i++) {
-                    if (i > 0) preview.append(", ");
-                    preview.append(res.completions.get(i));
-                }
-                lastSuccessWallMs = System.currentTimeMillis();
-                lastSuccessLatencyMs = res.latencyMs;
-                lastSuccessModel = model;
-                lastSuccessPreview = preview.toString();
+            GeniusBoardClient.SuggestResult result = null;
+            try {
+                result = GeniusBoardClient.suggest(appCtx, textBefore, textAfter,
+                        SuggestionStore.trailingWord(textBefore), "both", false, ScreenContext.forPrompt(appCtx));
+            } finally {
+                final GeniusBoardClient.SuggestResult res = result;
+                MAIN_HANDLER.post(() -> {
+                    activeRequests--;
+                    if (res != null) onSuggestions(service, session, model, textBefore, res);
+                    String next = waitingText;
+                    waitingText = null;
+                    if (next != null && next.equals(lastText)) request(service, next);
+                });
             }
-
-            MAIN_HANDLER.post(() -> {
-                if (REQUEST_SEQ.get() != seq) return;
-                if (sensitiveField || !GeniusBoardConfig.isEnabled(service)) return;
-
-                InputConnection ic = service.getCurrentInputConnection();
-                if (ic == null) return;
-                CharSequence liveBeforeCs = ic.getTextBeforeCursor(200, 0);
-                if (liveBeforeCs == null || !textBefore.equals(liveBeforeCs.toString())) {
-                    return;
-                }
-
-                List<CandidateAction> actions = new ArrayList<>(3);
-                String effectiveBefore = textBefore;
-
-                if ("auto".equals(acMode) && endedWithBoundary && res.autocorrect != null) {
-                    if (applyAutocorrect(res.autocorrect, true)) {
-                        CharSequence postAcCs = ic.getTextBeforeCursor(200, 0);
-                        if (postAcCs != null) {
-                            effectiveBefore = postAcCs.toString();
-                            lastQueriedText = effectiveBefore;
-                        }
-                        actions.add(new CandidateAction(
-                                ActionType.UNDO,
-                                "↩ " + res.autocorrect.original,
-                                res.autocorrect.original,
-                                res.autocorrect.replacement
-                        ));
-                    }
-                } else if ("suggest".equals(acMode) && res.autocorrect != null) {
-                    String repl = res.autocorrect.replacement;
-                    actions.add(new CandidateAction(
-                            ActionType.AUTOCORRECT,
-                            showBadge ? ("✦ " + repl) : repl,
-                            repl,
-                            res.autocorrect.original
-                    ));
-                }
-
-                for (String completion : res.completions) {
-                    if (actions.size() >= 3) break;
-                    if (completion == null) continue;
-                    String trimmed = completion.trim();
-                    if (trimmed.isEmpty()) continue;
-                    String display = showBadge ? ("✦ " + trimmed) : trimmed;
-                    actions.add(new CandidateAction(ActionType.COMPLETION, display, trimmed, null));
-                }
-
-                if (actions.isEmpty()) return;
-
-                cachedSuggestions = new CachedSuggestions(
-                        effectiveBefore, actions, SystemClock.elapsedRealtime());
-                pushToNativeHolder(actions);
-            });
         });
     }
 
-    private static void pushToNativeHolder(List<CandidateAction> actions) {
-        if (!nativeBridgeReady || actions == null || actions.isEmpty()) return;
-        View holder = candidatesHolderRef.get();
-        if (holder == null || !holder.isShown() || holder.getVisibility() != View.VISIBLE) {
-            Log.i(TAG, "skip inject: holder=" + (holder != null)
-                    + " shown=" + (holder != null && holder.isShown())
-                    + " vis=" + (holder != null ? holder.getVisibility() : -1));
+    private static void onSuggestions(
+            InputMethodService service, long session, String model, String base, GeniusBoardClient.SuggestResult res) {
+        Log.i(TAG, "suggest ok=" + res.ok + " ms=" + res.latencyMs
+                + " completions=" + res.completions.size()
+                + " ac=" + (res.autocorrect != null)
+                + (res.error != null ? " err=" + res.error : ""));
+        if (!res.ok) return;
+        if (!res.completions.isEmpty()) {
+            lastSuccessWallMs = System.currentTimeMillis();
+            lastSuccessLatencyMs = res.latencyMs;
+            lastSuccessModel = model;
+            lastSuccessPreview = String.join(", ", res.completions);
+        }
+        if (session != SESSION.get() || sensitiveField || !GeniusBoardConfig.isEnabled(service)) return;
+        String live = textBeforeCursor(service);
+        if (live == null) return;
+
+        String acMode = GeniusBoardConfig.getAutocorrectMode(service);
+        GeniusBoardClient.Autocorrect fix = res.autocorrect;
+        if (fix != null && live.equals(base) && !"off".equals(acMode)
+                && SuggestionStore.endsAtBoundary(base) && !KEPT_SPELLINGS.contains(fix.original)) {
+            if ("auto".equals(acMode)) {
+                if (applyAutocorrect(fix, true)) {
+                    live = lastText;
+                    base = lastText;
+                    undoAction = new CandidateAction(
+                            ActionType.UNDO, "↩ " + fix.original, fix.original, fix.replacement);
+                    undoText = live;
+                }
+            } else {
+                String label = GeniusBoardConfig.isShowAiBadge(service) ? "✦ " + fix.replacement : fix.replacement;
+                undoAction = new CandidateAction(ActionType.AUTOCORRECT, label, fix.replacement, fix.original);
+                undoText = live;
+            }
+        }
+        STORE.add(base, res.completions);
+        render(service, live);
+    }
+
+    /** Puts the suggestions that fit {@code live} into Gboard's bar, or leaves Gboard's own there. */
+    private static void render(InputMethodService service, String live) {
+        boolean badge = GeniusBoardConfig.isShowAiBadge(service);
+        List<CandidateAction> actions = new ArrayList<>(3);
+        int used = 0;
+        if (undoAction != null && live.equals(undoText)) {
+            actions.add(undoAction);
+            used += undoAction.displayText.length();
+        }
+        if (!live.trim().isEmpty()) {
+            for (SuggestionStore.Pick pick : STORE.match(live, badge ? 2 : 0)) {
+                String label = badge ? "✦ " + pick.display : pick.display;
+                if (actions.size() == 3) break;
+                if (used > 0 && used + label.length() > SuggestionStore.BAR_CHARS) continue;
+                actions.add(new CandidateAction(ActionType.COMPLETION, label, pick.display, pick.result));
+                used += label.length();
+            }
+        }
+        if (actions.isEmpty()) {
+            // Never leave suggestions for older text in the bar: a tap would insert the wrong words.
+            if (!shownKey.isEmpty()) showStock();
             return;
         }
+        pushToNativeHolder(actions, used);
+    }
+
+    private static void showStock() {
+        shownKey = Collections.emptyList();
+        View holder = candidatesHolderRef.get();
+        if (holder == null || !ensureHolderMethods(holder)) return;
+        applyingLlmCandidates = true;
+        try {
+            holderClearMethod.invoke(holder);
+            if (stockCandidates.isEmpty()) {
+                showToolbar();
+            } else {
+                holderSetMethod.invoke(holder, stockCandidates);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to restore Gboard suggestions", t);
+        } finally {
+            applyingLlmCandidates = false;
+        }
+    }
+
+    /** Gboard's own candidates only expose their text through toString(). */
+    private static String stockText(Object candidate) {
+        String s = String.valueOf(candidate);
+        String start = "Candidate : text = '";
+        int from = s.indexOf(start);
+        int to = s.indexOf("' : rank = ");
+        return from < 0 || to < from ? "" : s.substring(from + start.length(), to);
+    }
+
+    private static void pushToNativeHolder(List<CandidateAction> actions, int usedChars) {
+        if (!nativeBridgeReady || actions == null || actions.isEmpty()) return;
+        View holder = candidatesHolderRef.get();
+        if (holder == null) return;
         if (!ensureHolderMethods(holder)) return;
+
+        List<String> texts = new ArrayList<>(3);
+        for (CandidateAction action : actions) texts.add(action.displayText);
+        List<Object> fillers = new ArrayList<>(2);
+        for (Object stock : stockCandidates) {
+            String text = stockText(stock);
+            if (actions.size() + fillers.size() >= 3) break;
+            if (text.trim().isEmpty() || usedChars + text.length() > SuggestionStore.BAR_CHARS) continue;
+            if (isShown(actions, text)) continue;
+            fillers.add(stock);
+            texts.add(text);
+            usedChars += text.length();
+        }
+        List<String> shown = new ArrayList<>(texts);
+        // The same words can stand for a different edit once the text has changed.
+        for (CandidateAction action : actions) shown.add(action.original);
+        if (shown.equals(shownKey)) return;
 
         try {
             List<Object> nativeCandidates = new ArrayList<>(Math.min(3, actions.size()));
@@ -615,49 +714,110 @@ public final class GeniusBoardHook {
                 }
             }
             if (nativeCandidates.isEmpty()) return;
+            nativeCandidates.addAll(fillers);
 
             applyingLlmCandidates = true;
             try {
-                holderClearMethod.invoke(holder);
-                holderSetMethod.invoke(holder, nativeCandidates);
+                if (holder.isShown()) {
+                    holderClearMethod.invoke(holder);
+                    holderSetMethod.invoke(holder, nativeCandidates);
+                } else if (!revealBar(nativeCandidates)) {
+                    return;
+                }
             } finally {
                 applyingLlmCandidates = false;
             }
-            Log.i(TAG, "injected " + nativeCandidates.size() + " native candidates");
+            fitWidths((ViewGroup) holder);
+            shownKey = shown;
+            Log.i(TAG, "injected ai=" + count + " stock=" + fillers.size());
         } catch (Throwable t) {
             Log.e(TAG, "Failed to inject candidates into native holder", t);
         }
     }
 
-    private static void applyCompletion(String completion) {
+    private static boolean isShown(List<CandidateAction> actions, String text) {
+        for (CandidateAction action : actions) {
+            if (action.text.equalsIgnoreCase(text)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Gboard gives every slot a third of the bar, which would shrink or cut phrases. Share the width by text length
+     * instead. Gboard sets its own widths again whenever it shows its own suggestions.
+     */
+    private static void fitWidths(ViewGroup holder) {
+        List<View> slots = new ArrayList<>(3);
+        for (int i = 0; i < holder.getChildCount(); i++) {
+            View child = holder.getChildAt(i);
+            if (child.getVisibility() == View.VISIBLE) slots.add(child);
+        }
+        int width = holder.getWidth() - holder.getPaddingLeft() - holder.getPaddingRight();
+        if (slots.isEmpty() || width <= 0) return;
+        // Gboard does not fill the slots from left to right, so measure what each one really shows.
+        int[] weights = new int[slots.size()];
+        int total = 0;
+        for (int i = 0; i < weights.length; i++) {
+            weights[i] = Math.max(4, longestText(slots.get(i))) + 2;
+            total += weights[i];
+        }
+        for (int i = 0; i < weights.length; i++) {
+            int slotWidth = width * weights[i] / total;
+            View slot = slots.get(i);
+            setWidth(slot, slotWidth);
+            // The last slot is a wrapper around one or more keys.
+            if (slot instanceof ViewGroup && !SOFT_KEY_VIEW.equals(slot.getClass().getName())) {
+                ViewGroup wrapper = (ViewGroup) slot;
+                for (int j = 0; j < wrapper.getChildCount(); j++) {
+                    if (wrapper.getChildAt(j).getVisibility() == View.VISIBLE) setWidth(wrapper.getChildAt(j), slotWidth);
+                }
+            }
+        }
+    }
+
+    private static int longestText(View view) {
+        if (view.getVisibility() != View.VISIBLE) return 0;
+        if (view instanceof TextView) return ((TextView) view).getText().length();
+        int longest = 0;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) longest = Math.max(longest, longestText(group.getChildAt(i)));
+        }
+        return longest;
+    }
+
+    private static void setWidth(View view, int width) {
+        ViewGroup.LayoutParams params = view.getLayoutParams();
+        if (params == null || params.width == width) return;
+        params.width = width;
+        view.setLayoutParams(params);
+    }
+
+    private static void applyCompletion(CandidateAction action) {
         InputMethodService service = serviceRef.get();
-        if (service == null || completion == null || completion.isEmpty()) return;
-        InputConnection ic = service.getCurrentInputConnection();
-        if (ic == null) return;
+        InputConnection ic = service == null ? null : service.getCurrentInputConnection();
+        String live = service == null ? null : textBeforeCursor(service);
+        if (ic == null || live == null) return;
 
-        CharSequence beforeCs = ic.getTextBeforeCursor(160, 0);
-        String before = beforeCs == null ? "" : beforeCs.toString();
-        String partial = extractTrailingWord(before);
+        String result = action.original;
+        int same = 0;
+        int max = Math.min(live.length(), result.length());
+        while (same < max && live.charAt(same) == result.charAt(same)) same++;
+        // Only the word being typed may be replaced. Anything else means the text changed since this was shown.
+        if (live.length() - same > SuggestionStore.trailingWord(live).length()) return;
 
-        suppressNextSelection = true;
-        cachedSuggestions = null;
+        String accepted = result + " ";
+        lastText = accepted;
+        // Gboard's own suggestions belong to the text before this tap.
+        stockCandidates = Collections.emptyList();
+        clearUndoState();
         ic.beginBatchEdit();
         ic.finishComposingText();
-        if (!partial.isEmpty()) {
-            ic.deleteSurroundingText(partial.length(), 0);
-        } else if (!before.isEmpty() && !Character.isWhitespace(before.charAt(before.length() - 1))) {
-            ic.commitText(" ", 1);
-        }
-        ic.commitText(completion + " ", 1);
+        if (live.length() > same) ic.deleteSurroundingText(live.length() - same, 0);
+        ic.commitText(accepted.substring(same), 1);
         ic.endBatchEdit();
-        clearUndoState();
-
-        final String nextBefore = (partial.isEmpty()
-                ? (before.isEmpty() || Character.isWhitespace(before.charAt(before.length() - 1)) ? before : before + " ")
-                : before.substring(0, before.length() - partial.length())) + completion + " ";
-        GeniusBoardClient.cancelInFlight();
-        final long seq = REQUEST_SEQ.incrementAndGet();
-        MAIN_HANDLER.postDelayed(() -> dispatchSuggest(service, seq, nextBefore, "", false), 30);
+        textAfterAutoSpace = accepted;
+        onTextChanged(service, accepted);
     }
 
     private static boolean applyAutocorrect(GeniusBoardClient.Autocorrect ac, boolean automatic) {
@@ -666,12 +826,12 @@ public final class GeniusBoardHook {
         InputConnection ic = service.getCurrentInputConnection();
         if (ic == null) return false;
 
-        CharSequence beforeCs = ic.getTextBeforeCursor(80, 0);
+        CharSequence beforeCs = ic.getTextBeforeCursor(TEXT_CHARS, 0);
         String before = beforeCs == null ? "" : beforeCs.toString();
 
         String trailing = "";
         String core = before;
-        while (!core.isEmpty() && isBoundaryChar(core.charAt(core.length() - 1))) {
+        while (!core.isEmpty() && SuggestionStore.isBoundary(core.charAt(core.length() - 1))) {
             trailing = core.charAt(core.length() - 1) + trailing;
             core = core.substring(0, core.length() - 1);
         }
@@ -681,7 +841,8 @@ public final class GeniusBoardHook {
         }
 
         int deleteCount = ac.original.length() + trailing.length();
-        suppressNextSelection = true;
+        String corrected = before.substring(0, before.length() - deleteCount) + ac.replacement + trailing;
+        lastText = corrected;
         ic.beginBatchEdit();
         ic.finishComposingText();
         ic.deleteSurroundingText(deleteCount, 0);
@@ -693,8 +854,9 @@ public final class GeniusBoardHook {
             lastAutoCorrectedTo = ac.replacement;
             lastTrailingDelimiter = trailing;
         } else {
-            cachedSuggestions = null;
             clearUndoState();
+            stockCandidates = Collections.emptyList();
+            onTextChanged(service, corrected);
         }
         return true;
     }
@@ -706,34 +868,27 @@ public final class GeniusBoardHook {
         if (ic == null) return;
 
         String expected = lastAutoCorrectedTo + lastTrailingDelimiter;
-        CharSequence beforeCs = ic.getTextBeforeCursor(expected.length() + 4, 0);
+        CharSequence beforeCs = ic.getTextBeforeCursor(TEXT_CHARS, 0);
         String before = beforeCs == null ? "" : beforeCs.toString();
-        if (before.endsWith(expected)) {
-            suppressNextSelection = true;
-            ic.beginBatchEdit();
-            ic.deleteSurroundingText(expected.length(), 0);
-            ic.commitText(lastAutoCorrectedFrom + lastTrailingDelimiter, 1);
-            ic.endBatchEdit();
-        }
-        cachedSuggestions = null;
+        KEPT_SPELLINGS.add(lastAutoCorrectedFrom);
+        String restored = lastAutoCorrectedFrom + lastTrailingDelimiter;
         clearUndoState();
-        View holder = candidatesHolderRef.get();
-        if (holder != null && ensureHolderMethods(holder)) {
-            try {
-                applyingLlmCandidates = true;
-                try {
-                    holderClearMethod.invoke(holder);
-                } finally {
-                    applyingLlmCandidates = false;
-                }
-            } catch (Throwable ignored) {}
-        }
+        if (!before.endsWith(expected)) return;
+        lastText = before.substring(0, before.length() - expected.length()) + restored;
+        stockCandidates = Collections.emptyList();
+        ic.beginBatchEdit();
+        ic.deleteSurroundingText(expected.length(), 0);
+        ic.commitText(restored, 1);
+        ic.endBatchEdit();
+        onTextChanged(service, lastText);
     }
 
     private static void clearUndoState() {
         lastAutoCorrectedFrom = null;
         lastAutoCorrectedTo = null;
         lastTrailingDelimiter = "";
+        undoAction = null;
+        undoText = null;
     }
 
     private static boolean isSensitiveField(EditorInfo info) {
@@ -754,23 +909,5 @@ public final class GeniusBoardHook {
             }
         }
         return false;
-    }
-
-    private static boolean endsWithWordBoundary(String text) {
-        if (text == null || text.isEmpty()) return false;
-        return isBoundaryChar(text.charAt(text.length() - 1));
-    }
-
-    private static boolean isBoundaryChar(char c) {
-        return Character.isWhitespace(c) || c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':';
-    }
-
-    private static String extractTrailingWord(String text) {
-        if (text == null || text.isEmpty()) return "";
-        int i = text.length() - 1;
-        while (i >= 0 && !isBoundaryChar(text.charAt(i))) {
-            i--;
-        }
-        return text.substring(i + 1);
     }
 }

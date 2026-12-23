@@ -104,6 +104,31 @@ object HolderClearCandidatesFingerprint : Fingerprint(
     )
 )
 
+/**
+ * LatinPrimeKeyboard.appendTextCandidates(List, Candidate, boolean). The keyboard forwards it to whichever candidates
+ * controller this Gboard layout uses.
+ */
+object KeyboardAppendCandidatesFingerprint : Fingerprint(
+    definingClass = "Lcom/google/android/apps/inputmethod/latin/keyboard/LatinPrimeKeyboard;",
+    returnType = "V",
+    custom = { method, _ ->
+        method.parameterTypes.size == 3 && method.parameterTypes[0] == "Ljava/util/List;" && method.parameterTypes[2] == "Z"
+    }
+)
+
+/** LatinPrimeKeyboard.textCandidatesUpdated(boolean): false switches the bar to the toolbar. */
+object KeyboardCandidatesUpdatedFingerprint : Fingerprint(
+    definingClass = "Lcom/google/android/apps/inputmethod/latin/keyboard/LatinPrimeKeyboard;",
+    returnType = "V",
+    parameters = listOf("Z"),
+    filters = listOf(
+        methodCall(
+            returnType = "I",
+            parameters = listOf("Z")
+        )
+    )
+)
+
 object CandidateSelectFingerprint : Fingerprint(
     returnType = "Z",
     custom = { _, classDef -> classDef.superclass == IMS_SUPERCLASS },
