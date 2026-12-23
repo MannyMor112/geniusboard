@@ -15,6 +15,10 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
 - **Model Presets & Fast Latency:**
   - Preset picker includes `gpt-6-luna`, `gpt-5.6-luna`, `gpt-6.1-terra`, `gpt-5.6-terra`, `gpt-6.2-sol`, `gemini-2.5-flash-lite`, `gemini-2.5-flash`, `claude-haiku-4-5`, `claude-sonnet-4-6` (custom model IDs also supported).
   - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, early SSE stream exit, in-flight request cancellation, and a 128-entry on-device LRU cache.
+- **Screen Context (optional, off by default):** Suggestions can use the chat or page you are typing in, so they fit the conversation. Turn it on in **✦ GeniusBoard LLM** → **Screen Context**, then allow **GeniusBoard screen context** in Android's Accessibility settings.
+  - **Also follow me between apps** adds the last two apps you looked at. This is kept in memory only, for up to 10 minutes.
+  - Visible text is sent to your chosen AI provider while you type. **Show What the AI Last Saw** displays exactly what was sent.
+  - Skipped: screens with a password box, incognito fields, apps whose name looks like a bank, wallet or password manager, and any app you list. Numbers of five or more digits and one-time codes are hidden.
 - **Side-by-Side Install (No Root Required):** Includes **Install side-by-side (GeniusBoard)** (`com.google.android.inputmethod.latin.genius`) and bypasses Gboard's internal APK certificate check.
 - **Optional Local Backend (`local` mode / fallback):** If you prefer Termux CLI logins (`codex`, `claude`, `gemini`), switch Connection Mode to `local` or leave `direct` unsigned-in to fall back to `http://127.0.0.1:8765`.
 - **Standard Morphe Updates:** Built from `MorpheApp/morphe-patches-template` with dynamic fingerprint resolution and `.mpp` releases.

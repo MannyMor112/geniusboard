@@ -264,6 +264,47 @@ public final class GeniusBoardSettingsDialog {
         acCard.addView(acRow);
         body.addView(acCard, cardLp(context));
 
+        // --- Card: Screen context ---
+        LinearLayout screenCard = makeCard(context, bgCard, strokeColor);
+        screenCard.addView(makeSectionTitle(context, "SCREEN CONTEXT", textSecondary));
+        Switch screenSwitch = makeSwitch(context, "Understand the chat or page I'm typing in",
+                GeniusBoardConfig.isScreenContext(appCtx), textPrimary, accent, bgPillOff);
+        screenCard.addView(screenSwitch);
+        screenCard.addView(makeDivider(context, strokeColor));
+        Switch followSwitch = makeSwitch(context, "Also follow me between apps",
+                GeniusBoardConfig.isScreenFollow(appCtx), textPrimary, accent, bgPillOff);
+        screenCard.addView(followSwitch);
+
+        TextView screenStatus = makeText(context, "", 12.5f, textSecondary, false);
+        screenStatus.setPadding(0, dp(context, 6), 0, dp(context, 8));
+        screenCard.addView(screenStatus);
+
+        TextView screenPermissionPill = makePill(context, "Allow Screen Reading", 13.5f);
+        screenPermissionPill.setBackground(roundRect(accent, dp(context, 12), 0, 0));
+        screenPermissionPill.setTextColor(accentText);
+        screenPermissionPill.setOnClickListener(v -> GeniusBoardAuth.openAccessibilitySettings(context));
+        screenCard.addView(screenPermissionPill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 42)));
+
+        TextView screenPreviewPill = makePill(context, "Show What the AI Last Saw", 13f);
+        screenPreviewPill.setBackground(roundRect(bgPillOff, dp(context, 12), strokeColor, dp(context, 1)));
+        screenPreviewPill.setTextColor(textPrimary);
+        screenCard.addView(screenPreviewPill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 38)));
+        TextView screenPreview = makeText(context, "", 12.5f, textPrimary, false);
+        screenPreview.setPadding(0, dp(context, 8), 0, 0);
+        screenPreview.setVisibility(View.GONE);
+        screenCard.addView(screenPreview);
+
+        TextView blockLabel = makeText(context, "Never read these apps (names, separated by commas)",
+                12f, textSecondary, false);
+        blockLabel.setPadding(0, dp(context, 10), 0, 0);
+        screenCard.addView(blockLabel);
+        EditText blockInput = makeInput(context, GeniusBoardConfig.getScreenBlockList(appCtx),
+                "e.g. Health, Notes", false, bgInput, strokeColor, textPrimary, textSecondary);
+        screenCard.addView(blockInput, inputLp(context));
+        body.addView(screenCard, cardLp(context));
+
         // --- Card 5: Live Test ---
         LinearLayout testCard = makeCard(context, bgCard, strokeColor);
         TextView testBtn = makePill(context, "Test Live Suggestions", 14f);
@@ -344,6 +385,28 @@ public final class GeniusBoardSettingsDialog {
         shell.addView(footer);
 
         // --- UI refresh helpers ---
+        final Runnable refreshScreenSection = () -> {
+            boolean on = screenSwitch.isChecked();
+            boolean allowed = ScreenContext.isServiceOn();
+            followSwitch.setEnabled(on);
+            followSwitch.setAlpha(on ? 1f : 0.45f);
+            screenPermissionPill.setVisibility(on && !allowed ? View.VISIBLE : View.GONE);
+            screenPreviewPill.setVisibility(on && allowed ? View.VISIBLE : View.GONE);
+            if (!on) screenPreview.setVisibility(View.GONE);
+            String text;
+            if (!on) {
+                text = "Off. When on, visible text from the app you're typing in is sent to your AI provider.";
+            } else if (!allowed) {
+                text = "One step left: tap below, open Installed apps, and turn on GeniusBoard screen context. If "
+                        + "Android refuses, open Gboard's App info, tap ⋮, then Allow restricted settings.";
+            } else {
+                text = "✓ On. Visible text goes to your AI provider while you type. Password screens, incognito, banking, "
+                        + "wallet and password apps are skipped, and long numbers are hidden.";
+            }
+            screenStatus.setText(text);
+            screenStatus.setTextColor(on ? (allowed ? okColor : warnColor) : textSecondary);
+        };
+
         final Runnable refreshHeaderBadge = () -> {
             String prov = selectedProvider[0];
             String conn = selectedConnMode[0];
@@ -454,6 +517,7 @@ public final class GeniusBoardSettingsDialog {
         final Runnable persistForm = () -> {
             GeniusBoardConfig.setEnabled(appCtx, enabledSwitch.isChecked());
             GeniusBoardConfig.setShowAiBadge(appCtx, badgeSwitch.isChecked());
+            GeniusBoardConfig.setScreenBlockList(appCtx, blockInput.getText().toString());
             GeniusBoardConfig.setConnectionMode(appCtx, selectedConnMode[0]);
             String prov = selectedProvider[0];
             GeniusBoardConfig.setProvider(appCtx, prov);
@@ -474,6 +538,34 @@ public final class GeniusBoardSettingsDialog {
 
         // --- Wire listeners ---
         enabledSwitch.setOnCheckedChangeListener((b, c) -> refreshHeaderBadge.run());
+
+        // Saved at once: turning this off must stop screen reading even if the sheet is then dismissed.
+        screenSwitch.setOnCheckedChangeListener((b, on) -> {
+            GeniusBoardConfig.setScreenContext(appCtx, on);
+            if (!on) ScreenContext.clear();
+            refreshScreenSection.run();
+        });
+        followSwitch.setOnCheckedChangeListener((b, on) -> {
+            GeniusBoardConfig.setScreenFollow(appCtx, on);
+            if (!on) ScreenContext.clear();
+        });
+        screenPreviewPill.setOnClickListener(v -> {
+            String shared = ScreenContext.lastShared();
+            if (!shared.isEmpty()) {
+                screenPreview.setText(shared);
+                screenPreview.setVisibility(View.VISIBLE);
+                return;
+            }
+            IO_EXECUTOR.execute(() -> {
+                String own = ScreenContext.readOwnScreen(appCtx);
+                MAIN_HANDLER.post(() -> {
+                    screenPreview.setText(own.isEmpty()
+                            ? "Nothing sent yet, and this screen could not be read. Try turning screen reading off and on."
+                            : "Nothing sent yet. Screen reading works; for example, it can see this page:\n\n" + own);
+                    screenPreview.setVisibility(View.VISIBLE);
+                });
+            });
+        });
 
         for (int i = 0; i < PROVIDERS.length; i++) {
             final String nextProv = PROVIDERS[i];
@@ -614,6 +706,7 @@ public final class GeniusBoardSettingsDialog {
         });
 
         shell.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (hasFocus) refreshScreenSection.run();
             if (hasFocus && !pendingAuthUrl[0].isEmpty()) {
                 GeniusBoardAuth.nudgePendingAuth();
             }
@@ -659,6 +752,7 @@ public final class GeniusBoardSettingsDialog {
         });
 
         // Initial render
+        refreshScreenSection.run();
         refreshAuthSection.run();
         refreshModelChips.run();
         refreshAcPills.run();

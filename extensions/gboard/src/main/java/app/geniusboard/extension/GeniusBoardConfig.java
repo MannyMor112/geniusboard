@@ -14,6 +14,10 @@ public final class GeniusBoardConfig {
     private static final String KEY_AUTOCORRECT_MODE = "autocorrect_mode";
     private static final String KEY_DEBOUNCE_MS = "debounce_ms";
 
+    private static final String KEY_SCREEN_CONTEXT = "screen_context";
+    private static final String KEY_SCREEN_FOLLOW = "screen_follow";
+    private static final String KEY_SCREEN_BLOCK_LIST = "screen_block_list";
+
     private static final String KEY_OPENAI_ACCESS_TOKEN = "openai_access_token";
     private static final String KEY_OPENAI_REFRESH_TOKEN = "openai_refresh_token";
     private static final String KEY_OPENAI_ACCOUNT_ID = "openai_account_id";
@@ -48,6 +52,31 @@ public final class GeniusBoardConfig {
 
     public static void setShowAiBadge(Context context, boolean show) {
         prefs(context).edit().putBoolean(KEY_SHOW_AI_BADGE, show).apply();
+    }
+
+    /** Off by default: shares visible text from other apps with the AI provider. */
+    public static boolean isScreenContext(Context context) {
+        return prefs(context).getBoolean(KEY_SCREEN_CONTEXT, false);
+    }
+
+    public static void setScreenContext(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_CONTEXT, on).apply();
+    }
+
+    public static boolean isScreenFollow(Context context) {
+        return prefs(context).getBoolean(KEY_SCREEN_FOLLOW, false);
+    }
+
+    public static void setScreenFollow(Context context, boolean on) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_FOLLOW, on).apply();
+    }
+
+    public static String getScreenBlockList(Context context) {
+        return prefs(context).getString(KEY_SCREEN_BLOCK_LIST, "");
+    }
+
+    public static void setScreenBlockList(Context context, String apps) {
+        prefs(context).edit().putString(KEY_SCREEN_BLOCK_LIST, apps == null ? "" : apps.trim()).apply();
     }
 
     public static String getConnectionMode(Context context) {

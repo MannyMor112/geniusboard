@@ -246,6 +246,7 @@ public final class GeniusBoardHook {
     public static void onStartInputView(InputMethodService service, EditorInfo info, boolean restarting) {
         serviceRef = new WeakReference<>(service);
         sensitiveField = isSensitiveField(info);
+        ScreenContext.onTypingStarted(service, info, sensitiveField);
         lastQueriedText = "";
         cachedSuggestions = null;
         clearUndoState();
@@ -279,6 +280,7 @@ public final class GeniusBoardHook {
             return;
         }
         if (textBefore.equals(lastQueriedText)) return;
+        ScreenContext.onTyping(service);
 
         cachedSuggestions = null;
         CharSequence afterCs = ic.getTextAfterCursor(40, 0);
@@ -309,6 +311,7 @@ public final class GeniusBoardHook {
         lastQueriedText = "";
         cachedSuggestions = null;
         clearUndoState();
+        ScreenContext.onTypingStopped();
     }
 
     public static void onServiceDestroy(InputMethodService service) {
@@ -504,7 +507,7 @@ public final class GeniusBoardHook {
         EXECUTOR.execute(() -> {
             if (REQUEST_SEQ.get() != seq) return;
             GeniusBoardClient.SuggestResult res = GeniusBoardClient.suggest(
-                    appCtx, textBefore, textAfter, currentWord, "both");
+                    appCtx, textBefore, textAfter, currentWord, "both", false, ScreenContext.forPrompt(appCtx));
             if (REQUEST_SEQ.get() != seq) return;
 
             Log.i(TAG, "suggest ok=" + res.ok + " ms=" + res.latencyMs

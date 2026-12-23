@@ -215,6 +215,18 @@ public final class GeniusBoardAuth {
         }
     }
 
+    public static void openAccessibilitySettings(Context context) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            if (!(context instanceof Activity)) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            context.startActivity(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not open accessibility settings", t);
+        }
+    }
+
     /** Connects to our own listener once the browser is in front, to detect a background-network firewall. */
     private static void checkLoopbackReachable(long session, OAuthCallback callback) {
         Thread t = new Thread(() -> {

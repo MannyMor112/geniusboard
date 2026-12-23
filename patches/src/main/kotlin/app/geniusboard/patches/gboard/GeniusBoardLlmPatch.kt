@@ -6,6 +6,7 @@ import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceFile
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.util.smali.ExternalLabel
 import com.android.tools.smali.dexlib2.Opcode
@@ -13,8 +14,35 @@ import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import java.io.File
+
+private const val SCREEN_SERVICE_CLASS = "app.geniusboard.extension.GeniusBoardScreenService"
+
+/**
+ * Optional accessibility service behind "Screen context". Android keeps it off until the user enables it.
+ * It only receives app-switch events; screen text is read on demand.
+ */
+private const val SCREEN_SERVICE_CONFIG = """<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/geniusboard_screen_description"
+    android:notificationTimeout="200" />
+"""
+
+private const val SCREEN_SERVICE_DESCRIPTION =
+    "Lets GeniusBoard read the text on your screen, such as the chat you are replying to, so its suggestions fit " +
+        "what you mean. That text is sent to the AI provider you chose. It is only used while Screen context is on " +
+        "in GeniusBoard settings. Password screens, banking and wallet apps are skipped."
 
 private const val HOOK_CLASS = "Lapp/geniusboard/extension/GeniusBoardHook;"
+
+private fun File.writeNew(text: String) {
+    parentFile?.mkdirs()
+    writeText(text)
+}
 
 @Suppress("unused")
 val geniusBoardLlmPatch = patch(
@@ -31,6 +59,31 @@ val geniusBoardLlmPatch = patch(
         resourceXml("AndroidManifest.xml").use { manifest ->
             manifest.elements("application").firstOrNull()
                 ?.setAttribute("android:usesCleartextTraffic", "true")
+        }
+
+        resourceFile("res/xml/geniusboard_screen_service.xml", false).writeNew(SCREEN_SERVICE_CONFIG)
+        resourceXml("res/values/strings.xml").use { strings ->
+            strings.root.appendChild("string") {
+                setAttribute("name", "geniusboard_screen_description")
+                text = SCREEN_SERVICE_DESCRIPTION
+            }
+        }
+        resourceXml("AndroidManifest.xml").use { manifest ->
+            manifest.elements("application").first().appendChild("service") {
+                setAttribute("android:name", SCREEN_SERVICE_CLASS)
+                setAttribute("android:label", "GeniusBoard screen context")
+                setAttribute("android:permission", "android.permission.BIND_ACCESSIBILITY_SERVICE")
+                setAttribute("android:exported", "true")
+                appendChild("intent-filter") {
+                    appendChild("action") {
+                        setAttribute("android:name", "android.accessibilityservice.AccessibilityService")
+                    }
+                }
+                appendChild("meta-data") {
+                    setAttribute("android:name", "android.accessibilityservice")
+                    setAttribute("android:resource", "@xml/geniusboard_screen_service")
+                }
+            }
         }
 
         // Resolve Gboard's obfuscated Candidate, Candidate.Builder, and CandidatesHolder symbols dynamically.
