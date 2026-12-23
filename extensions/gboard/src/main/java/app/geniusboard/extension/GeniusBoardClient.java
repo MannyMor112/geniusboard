@@ -1,6 +1,7 @@
 package app.geniusboard.extension;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -94,7 +95,41 @@ public final class GeniusBoardClient {
         }
     }
 
+    private static final long WARM_MS = 60_000L;
+    private static volatile long lastNetworkMs = -WARM_MS;
+
     private GeniusBoardClient() {}
+
+    /**
+     * Opens the connection the first suggestion will use, and renews an expired sign-in, before there is anything to
+     * suggest. Sends no text. Call off the main thread.
+     */
+    static void warmUp(Context context) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastNetworkMs < WARM_MS) return;
+        Context appCtx = context.getApplicationContext();
+        String provider = GeniusBoardConfig.getProvider(appCtx);
+        if (!"direct".equals(GeniusBoardConfig.getConnectionMode(appCtx))
+                || !GeniusBoardConfig.hasDirectCredentials(appCtx, provider)) return;
+        lastNetworkMs = now;
+        try {
+            String url;
+            if ("gemini".equalsIgnoreCase(provider)) {
+                url = "https://generativelanguage.googleapis.com/";
+            } else if ("claude".equalsIgnoreCase(provider)) {
+                url = "https://api.anthropic.com/v1/messages";
+            } else if (!GeniusBoardConfig.getApiKey(appCtx, "openai").isEmpty()) {
+                url = "https://api.openai.com/v1/responses";
+            } else {
+                GeniusBoardAuth.ensureValidOpenAiToken(appCtx, false);
+                url = "https://chatgpt.com/backend-api/codex/responses";
+            }
+            // The answer is an error without a body; reading its status leaves the connection open for reuse.
+            openConnection(new URL(url), "HEAD", 2500, 5000).getResponseCode();
+        } catch (Throwable ignored) {
+            // Only a head start: the real request reports any problem.
+        }
+    }
 
     public static SuggestResult suggest(
             Context context,
@@ -127,6 +162,7 @@ public final class GeniusBoardClient {
             }
         }
 
+        lastNetworkMs = SystemClock.elapsedRealtime();
         SuggestResult result;
         if ("direct".equals(connectionMode) && GeniusBoardConfig.hasDirectCredentials(appCtx, provider)) {
             result = suggestDirect(appCtx, provider, model, safeBefore, textAfter, currentWord, screenContext, safeMode, t0);

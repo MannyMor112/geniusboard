@@ -15,6 +15,7 @@ Morphe patches for **Gboard** that inject LLM autocomplete and autocorrect direc
   - **OpenAI (ChatGPT browser OAuth PKCE):** Tap **Sign in with OpenAI** in Gboard Settings → `✦ GeniusBoard LLM` to sign in via an in-app browser sheet (Custom Tab) with a loopback callback (`localhost:1455`). The sheet deliberately leaves part of Gboard visible, because Power saving blocks the callback once Gboard is fully covered. It includes automatic token refresh and a **Paste & Finish** redirect URL fallback. Or paste an `OPENAI_API_KEY` under Advanced Settings.
   - **Gemini:** Tap **Get Gemini API Key** to grab a key from Google AI Studio and paste it in (default `gemini-2.5-flash-lite`).
   - **Claude:** Tap **Get Claude API Key** to grab a key from Anthropic Console and paste it in (default `claude-haiku-4-5`).
+- **Prepared Ahead:** When you pause, the next suggestions for each one in the bar are fetched in advance, so they show as soon as you tap. This uses up to 3 extra requests per pause, and stops at 80 requests a minute.
 - **Model Presets & Fast Latency:**
   - Preset picker includes `gpt-6-luna`, `gpt-5.6-luna`, `gpt-6.1-terra`, `gpt-5.6-terra`, `gpt-6.2-sol`, `gemini-2.5-flash-lite`, `gemini-2.5-flash`, `claude-haiku-4-5`, `claude-sonnet-4-6` (custom model IDs also supported).
   - Compact pipe-delimited output format, `service_tier: "priority"`, `reasoning.effort: "none"`, reused connections, and a 128-entry on-device LRU cache.
